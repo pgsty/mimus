@@ -99,14 +99,18 @@
 #include "lib/ilist.h"
 #include "libpq/libpq.h"
 #include "libpq/pqsignal.h"
+#include "libpq/pqformat.h"
+#include "mb/pg_wchar.h"
 #include "pgstat.h"
 #include "port/pg_bswap.h"
 #include "port/pg_getopt_ctx.h"
 #include "postmaster/autovacuum.h"
+#include "postmaster/fork_process.h"
 #include "postmaster/bgworker_internals.h"
 #include "postmaster/pgarch.h"
 #include "postmaster/postmaster.h"
 #include "postmaster/protocol_extension.h"
+#include "postmaster/bbf_protocol.h"
 #include "postmaster/syslogger.h"
 #include "postmaster/walsummarizer.h"
 #include "replication/logicallauncher.h"
@@ -126,6 +130,7 @@
 #include "utils/pidfile.h"
 #include "utils/timestamp.h"
 #include "utils/varlena.h"
+#include "utils/timeout.h"
 
 #ifdef EXEC_BACKEND
 #include "common/file_utils.h"
@@ -233,6 +238,9 @@ char	   *ListenAddresses;
 int			SuperuserReservedConnections;
 int			ReservedConnections;
 
+/* The hook for protocol extension init functions */
+listen_init_hook_type	listen_init_hook = NULL;
+
 /* The socket(s) we're listening to. */
 #define MAXLISTEN	64
 static int	NumListenSockets = 0;
@@ -240,6 +248,28 @@ static pgsocket *ListenSockets = NULL;
 
 /* Protocol id (0 = native) served by each entry of ListenSockets[] */
 static int	ListenSocketProtocols[MAXLISTEN];
+/* The wire protocol callbacks to use for those server sockets. */
+static BbfProtocolConfig *ListenConfig[MAXLISTEN];
+
+BbfProtocolConfig default_protocol_config = {
+	libpq_accept,
+	libpq_close,
+	libpq_init,
+	libpq_start,
+	libpq_authenticate,
+	libpq_mainfunc,
+	libpq_send_message,
+	libpq_send_cancel_key,
+	libpq_comm_reset,
+	libpq_is_reading_msg,
+	libpq_send_ready_for_query,
+	libpq_read_command,
+	libpq_end_command,
+	NULL, NULL, NULL, NULL,		/* use libpq defaults for printtup*() */
+	NULL,
+	libpq_report_param_status,
+	libpq_direct_ssl_handshake
+};
 
 /* still more option variables */
 bool		EnableSSL = false;
@@ -442,9 +472,8 @@ static void LogChildExit(int lev, const char *procname,
 static void PostmasterStateMachine(void);
 static void UpdatePMState(PMState newState);
 
-pg_noreturn static void ExitPostmaster(int status);
 static int	ServerLoop(void);
-static int	BackendStartup(ClientSocket *client_sock);
+static int	BackendStartup(ClientSocket *client_sock, BbfProtocolConfig *protocol_config);
 static void report_fork_failure_to_client(ClientSocket *client_sock, int errnum);
 static CAC_state canAcceptConnections(BackendType backend_type);
 static void signal_child(PMChild *pmchild, int signal);
@@ -1301,6 +1330,10 @@ PostmasterMain(int argc, char *argv[])
 			proto->listen_init();
 	}
 
+	/* Register listeners from the Babelfish API. */
+	if (listen_init_hook != NULL)
+		listen_init_hook();
+
 	/*
 	 * check that we have some socket to listen on
 	 */
@@ -1443,6 +1476,126 @@ PostmasterMain(int argc, char *argv[])
 	abort();					/* not reached */
 }
 
+int
+libpq_accept(pgsocket server_fd, ClientSocket *client_sock)
+{
+	return AcceptConnection(server_fd, client_sock);
+}
+
+int
+libpq_close(pgsocket server_fd)
+{
+	return closesocket(server_fd);
+}
+
+Port*
+libpq_init(ClientSocket *client_sock)
+{
+	return pq_init(client_sock);
+}
+
+int
+libpq_start(Port *port)
+{
+	return ProcessStartupPacket(port);
+}
+
+void
+libpq_authenticate(Port *port, const char **username)
+{
+	PerformAuthentication(port);
+}
+
+void
+libpq_mainfunc(Port *port)
+{
+	PostgresMain(port->database_name, port->user_name);
+}
+
+void
+libpq_send_message(ErrorData *edata)
+{
+	send_message_to_frontend(edata);
+}
+
+void
+libpq_send_cancel_key(int pid, char *key, int key_len)
+{
+	StringInfoData buf;
+
+	pq_beginmessage(&buf, 'K');
+	pq_sendint32(&buf, (int32) pid);
+	pq_sendbytes(&buf, key, key_len);
+	pq_endmessage(&buf);
+	/* Need not flush since ReadyForQuery will do it. */
+
+}
+
+void
+libpq_report_param_status(const char *name, char *val)
+{
+	StringInfoData msgbuf;
+	char	   *conv;
+
+	/*
+	 * Skip the report if the value cannot be converted to the client
+	 * encoding.
+	 */
+	conv = pg_server_to_client_noerror(val, strlen(val));
+	if (conv == NULL)
+		ereport(WARNING,
+				(errcode(ERRCODE_UNTRANSLATABLE_CHARACTER),
+				 errmsg("could not report value of parameter \"%s\" to the client",
+						name),
+				 errdetail("The value cannot be converted to client encoding \"%s\".",
+						   pg_get_client_encoding_name())));
+	else
+	{
+		pq_beginmessage(&msgbuf, 'S');
+		pq_sendstring(&msgbuf, name);
+		pq_sendbytes(&msgbuf, conv, strlen(conv) + 1);
+		pq_endmessage(&msgbuf);
+
+		if (conv != val)
+			pfree(conv);
+	}
+}
+
+void
+libpq_comm_reset(void)
+{
+	pq_comm_reset();
+}
+
+bool
+libpq_is_reading_msg(void)
+{
+	return pq_is_reading_msg();
+}
+
+void
+libpq_send_ready_for_query(CommandDest dest)
+{
+	ReadyForQuery(dest);
+}
+
+int
+libpq_read_command(StringInfo inBuf)
+{
+	return SocketBackendReadCommand(inBuf);
+}
+
+void
+libpq_end_command(QueryCompletion *qc, CommandDest dest)
+{
+	EndCommand(qc, dest, false);
+}
+
+int
+libpq_direct_ssl_handshake(struct Port *port)
+{
+	return ProcessSSLStartup(port);
+}
 
 /*
  * on_proc_exit callback to close server's listen sockets
@@ -1458,10 +1611,11 @@ CloseServerPorts(int status, Datum arg)
 	 * before we remove the postmaster.pid lockfile; otherwise there's a race
 	 * condition if a new postmaster wants to re-use the TCP port number.
 	 */
-	for (i = 0; i < NumListenSockets; i++)
-	{
-		if (closesocket(ListenSockets[i]) != 0)
+	for (i = 0; i < NumListenSockets; i++) {
+		if ((ListenConfig[i]->fn_close)(ListenSockets[i]) != 0)
 			elog(LOG, "could not close listen socket: %m");
+
+		ListenConfig[i] = NULL;
 	}
 	NumListenSockets = 0;
 
@@ -1539,6 +1693,35 @@ getInstallationPaths(const char *argv0)
 	 * It's not worth checking the share/ directory.  If the lib/ directory is
 	 * there, then share/ probably is too.
 	 */
+}
+
+int
+listen_have_free_slot(void)
+{
+	/* See if there is still room to add 1 more socket. */
+	if (NumListenSockets == MAXLISTEN) {
+		ereport(LOG,
+				(errmsg("could not bind to all requested addresses: MAXLISTEN (%d) exceeded",
+						MAXLISTEN)));
+
+		return false;
+	}
+
+	return true;
+}
+
+void
+listen_add_socket(pgsocket fd, BbfProtocolConfig *protocol_config)
+{
+	/* Caller must have checked with listen_have_free_slot() before */
+	Assert(NumListenSockets < MAXLISTEN);
+
+	if (protocol_config == NULL)
+		protocol_config = &default_protocol_config;
+
+	ListenSockets[NumListenSockets] = fd;
+	ListenConfig[NumListenSockets] = protocol_config;
+	(NumListenSockets)++;
 }
 
 /*
@@ -1745,15 +1928,17 @@ ServerLoop(void)
 			{
 				ClientSocket s;
 
-				s.protocol_id = *(const int *) events[i].user_data;
-
-				if (AcceptConnection(events[i].fd, &s) == STATUS_OK)
-					BackendStartup(&s);
+				int listen_index = (const int *) events[i].user_data - ListenSocketProtocols;
+				Assert(listen_index >= 0 && listen_index < NumListenSockets &&
+					   ListenSockets[listen_index] == events[i].fd);
+				s.protocol_id = ListenSocketProtocols[listen_index];
+				if ((ListenConfig[listen_index]->fn_accept)(events[i].fd, &s) == STATUS_OK)
+					BackendStartup(&s, ListenConfig[listen_index]);
 
 				/* We no longer need the open socket in this process */
 				if (s.sock != PGINVALID_SOCKET)
 				{
-					if (closesocket(s.sock) != 0)
+					if ((ListenConfig[listen_index]->fn_close)(s.sock) != 0)
 						elog(LOG, "could not close client socket: %m");
 				}
 			}
@@ -1936,10 +2121,11 @@ ClosePostmasterPorts(bool am_syslogger)
 #ifndef EXEC_BACKEND
 	if (ListenSockets)
 	{
-		for (int i = 0; i < NumListenSockets; i++)
-		{
-			if (closesocket(ListenSockets[i]) != 0)
+		for (int i = 0; i < NumListenSockets; i++) {
+			if ((ListenConfig[i]->fn_close)(ListenSockets[i]) != 0)
 				elog(LOG, "could not close listen socket: %m");
+			
+			ListenConfig[i] = NULL;
 		}
 		pfree(ListenSockets);
 	}
@@ -3599,7 +3785,7 @@ TerminateChildren(int signal)
 /*
  * ListenServerPortForProtocol -- open a listen socket served by a protocol
  * extension.  Only valid while the postmaster is creating its sockets, i.e.
- * from a ProtocolExtensionConfig->listen_init callback.
+ * from a BbfProtocolConfig->listen_init callback.
  */
 int
 ListenServerPortForProtocol(int protocol_id, int family, const char *hostName,
@@ -3632,7 +3818,7 @@ ListenServerPortForProtocol(int protocol_id, int family, const char *hostName,
  * StartBackgroundWorker.
  */
 static int
-BackendStartup(ClientSocket *client_sock)
+BackendStartup(ClientSocket *client_sock, BbfProtocolConfig *protocol_config)
 {
 	PMChild    *bn = NULL;
 	pid_t		pid;
@@ -3678,6 +3864,7 @@ BackendStartup(ClientSocket *client_sock)
 
 	/* Pass down canAcceptConnections state */
 	startup_data.canAcceptConnections = cac;
+	startup_data.protocol_config = protocol_config;
 	bn->rw = NULL;
 
 	/* Hasn't asked to be notified about any bgworkers yet */
@@ -3748,7 +3935,7 @@ report_fork_failure_to_client(ClientSocket *client_sock, int errnum)
  *
  * Do NOT call exit() directly --- always go through here!
  */
-static void
+void
 ExitPostmaster(int status)
 {
 #ifdef HAVE_PTHREAD_IS_THREADED_NP
@@ -4632,6 +4819,93 @@ PostmasterMarkPIDForWorkerNotify(int pid)
 	}
 	return false;
 }
+
+// int
+// libpq_accept(pgsocket server_fd, Port *port)
+// {
+// 	return StreamConnection(server_fd, port);
+// }
+
+// void
+// libpq_close(pgsocket server_fd)
+// {
+// 	StreamClose(server_fd);
+// }
+
+// void
+// libpq_init(void)
+// {
+// 	pq_init();
+// }
+
+// int
+// libpq_start(Port *port)
+// {
+// 	return ProcessStartupPacket(port, false, false);
+// }
+
+// void
+// libpq_authenticate(Port *port, const char **username)
+// {
+// 	PerformAuthentication(port);
+// }
+
+// void
+// libpq_mainfunc(Port *port, int argc, char *argv[])
+// {
+// 	PostgresMain(argc, argv, port->database_name,
+// 				 port->database_oid? atooid(port->database_oid) : InvalidOid,
+// 				 port->user_name);
+// }
+
+// void
+// libpq_send_message(ErrorData *edata)
+// {
+// 	send_message_to_frontend(edata);
+// }
+
+// void
+// libpq_send_cancel_key(int pid, int32 key)
+// {
+// 	StringInfoData buf;
+
+// 	pq_beginmessage(&buf, 'K');
+// 	pq_sendint32(&buf, (int32) pid);
+// 	pq_sendint32(&buf, (int32) key);
+// 	pq_endmessage(&buf);
+// 	/* Need not flush since ReadyForQuery will do it. */
+
+// }
+
+// void
+// libpq_comm_reset(void)
+// {
+// 	pq_comm_reset();
+// }
+
+// bool
+// libpq_is_reading_msg(void)
+// {
+// 	return pq_is_reading_msg();
+// }
+
+// void
+// libpq_send_ready_for_query(CommandDest dest)
+// {
+// 	ReadyForQuery(dest);
+// }
+
+// int
+// libpq_read_command(StringInfo inBuf)
+// {
+// 	return SocketBackendReadCommand(inBuf);
+// }
+
+// void
+// libpq_end_command(QueryCompletion *qc, CommandDest dest)
+// {
+// 	EndCommand(qc, dest, false);
+// }
 
 #ifdef WIN32
 

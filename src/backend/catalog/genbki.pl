@@ -61,6 +61,15 @@ my %syscache_catalogs;
 my %oidcounts;
 my @system_constraints;
 
+# Define all the new extension syscache IDs here
+my @extension_syscaches = qw(
+    SYSDATABASEOID
+    SYSDATABASENAME
+    PROCNAMENSPSIGNATURE
+    SYSNAMESPACENAME
+    AUTHIDUSEREXTROLENAME
+);
+
 foreach my $header (@ARGV)
 {
 	$header =~ /(.+)\.h$/
@@ -835,8 +844,23 @@ foreach my $syscache (sort keys %syscaches)
 	print $syscache_info_fh "\t},\n";
 }
 
+#
+# Below are cache IDs for extensions. We need to have them defined here
+# instead of their respective extension modules because we do not want
+# the IDs to conflict.
+#
+my $last_extension_syscache;
+foreach my $extension_syscache (@extension_syscaches)
+{
+    print $syscache_ids_fh "\t$extension_syscache,\n";
+    $last_extension_syscache = $extension_syscache;
+}
+
+# Finalize and define the SysCache sizes including extensions
 print $syscache_ids_fh "} SysCacheIdentifier;\n";
-print $syscache_ids_fh "#define SysCacheSize ($last_syscache + 1)\n\n";
+
+print $syscache_ids_fh "#define SysCacheNoExtensionSize ($last_syscache + 1)\n";
+print $syscache_ids_fh "#define SysCacheSize ($last_extension_syscache + 1)\n\n";
 
 # Closing boilerplate for syscache_ids.h
 print $syscache_ids_fh "#endif\t\t\t\t\t\t\t/* SYSCACHE_IDS_H */\n";

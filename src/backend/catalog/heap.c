@@ -61,14 +61,17 @@
 #include "catalog/storage.h"
 #include "commands/tablecmds.h"
 #include "commands/typecmds.h"
+#include "executor/spi.h"
 #include "common/int.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
+#include "parser/parser.h"      /* only needed for GUC variables */
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
 #include "parser/parse_expr.h"
 #include "parser/parse_relation.h"
+#include "parser/parse_target.h"
 #include "parser/parsetree.h"
 #include "partitioning/partdesc.h"
 #include "pgstat.h"
@@ -77,10 +80,15 @@
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
+#include "utils/guc.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
+#include "utils/queryenvironment.h"
 
+InvokePreAddConstraintsHook_type InvokePreAddConstraintsHook = NULL;
+transform_check_constraint_expr_hook_type transform_check_constraint_expr_hook = NULL;
+drop_relation_refcnt_hook_type drop_relation_refcnt_hook = NULL;
 
 /* Potentially set by pg_upgrade_support functions */
 Oid			binary_upgrade_next_heap_pg_class_oid = InvalidOid;
@@ -408,7 +416,7 @@ heap_create(const char *relname,
 											   relpersistence,
 											   relfrozenxid, relminmxid);
 		else if (RELKIND_HAS_STORAGE(rel->rd_rel->relkind))
-			RelationCreateStoragePercona(prev_rlocator, new_rlocator, relpersistence, true);
+			RelationCreateStoragePercona(prev_rlocator, new_rlocator, relpersistence, !IsTsqlTableVariable(rel));
 		else
 			Assert(false);
 
@@ -1415,6 +1423,48 @@ AddNewRelationType(const char *typeName,
 				   InvalidOid); /* rowtypes never have a collation */
 }
 
+/* -------------------------------
+ *      CheckTempTableHasDependencies
+ *
+ *		User-defined types in TSQL will have typacl set. Types created during
+ *		Babelfish initialization such as nvarchar will not, so we can use typacl
+ * 		to determine if a type is user-defined.
+ *
+ *      Returns true if there are dependencies on
+ *		- User defined data types
+ */
+bool CheckTempTableHasDependencies(TupleDesc tupdesc)
+{
+	int i;
+	int	natts = tupdesc->natts;
+
+	for (i = 0; i < natts; i++)
+	{
+		Oid atttypid = TupleDescAttr(tupdesc, i)->atttypid;
+		HeapTuple tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(atttypid));
+
+		if (HeapTupleIsValid(tup))
+		{
+			bool isnull;
+			Form_pg_type typtup = (Form_pg_type) GETSTRUCT(tup);
+			if (typtup->typtype != TYPTYPE_DOMAIN)
+			{
+				ReleaseSysCache(tup);
+				continue;
+			}
+
+			SysCacheGetAttr(TYPEOID, tup, Anum_pg_type_typacl, &isnull);
+			if (!isnull)
+			{
+				ReleaseSysCache(tup);
+				return true;
+			}
+			ReleaseSysCache(tup);
+		}
+	}
+	return false;
+}
+
 /* --------------------------------
  *		heap_create_with_catalog
  *
@@ -1477,8 +1527,8 @@ heap_create_with_catalog(const char *relname,
 	Relation	new_rel_desc;
 	Acl		   *relacl;
 	Oid			existing_relid;
-	Oid			new_type_oid;
 	bool		create_rowtype;
+	Oid			new_type_oid;
 	XLogRecPtr	attversion = InvalidXLogRecPtr;
 	RelFileLocator *old_rlocator = NULL;
 	Relation	old_rel;
@@ -1487,6 +1537,21 @@ heap_create_with_catalog(const char *relname,
 	RelFileNumber relfilenumber = InvalidRelFileNumber;
 	TransactionId relfrozenxid;
 	MultiXactId relminmxid;
+	bool		is_enr = false;
+
+	if (IsTsqlTempTable(relpersistence))
+	{
+		/*
+		 * in TSQL, temporary table name should start with '#'.
+		 * If temporary table name does not start with '#', assume it is a PG temporary table.
+		 * This can happen in the case of internal query to create PG temporary table for Babelfish
+		 *
+		 * Also skip ENR for cases where a Temporary Table dependent objects might be involved.
+		 * On the other hand, all Table Variables are in ENR.
+		 */
+		if (relname && strlen(relname) > 0)
+			is_enr = (relname[0] == '@') || (relname[0] == '#' && !CheckTempTableHasDependencies(tupdesc));
+	}
 
 	pg_class_desc = table_open(RelationRelationId, RowExclusiveLock);
 
@@ -1506,9 +1571,10 @@ heap_create_with_catalog(const char *relname,
 	/*
 	 * This would fail later on anyway, if the relation already exists.  But
 	 * by catching it here we can emit a nicer error message.
+	 * But allow same-name ENR as long as the it's not in the current query env.
 	 */
 	existing_relid = get_relname_relid(relname, relnamespace);
-	if (existing_relid != InvalidOid)
+	if (existing_relid != InvalidOid && (!is_enr || get_ENR(currentQueryEnv, relname, false)))
 		ereport(ERROR,
 				(errcode(ERRCODE_DUPLICATE_TABLE),
 				 errmsg("relation \"%s\" already exists", relname)));
@@ -1533,7 +1599,8 @@ heap_create_with_catalog(const char *relname,
 		old_type_oid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
 									   CStringGetDatum(relname),
 									   ObjectIdGetDatum(relnamespace));
-		if (OidIsValid(old_type_oid))
+		if (OidIsValid(old_type_oid) &&
+			(!is_enr || get_ENR(currentQueryEnv, relname, false)))
 		{
 			if (!moveArrayTypeName(old_type_oid, relname, relnamespace))
 				ereport(ERROR,
@@ -1619,7 +1686,8 @@ heap_create_with_catalog(const char *relname,
 	 * it doesn't hurt to hold AccessExclusiveLock.  Do it here so callers
 	 * can't accidentally vary in their lock mode or acquisition timing.
 	 */
-	LockRelationOid(relid, AccessExclusiveLock);
+	if (!is_enr)
+		LockRelationOid(relid, AccessExclusiveLock);
 
 	/*
 	 * Determine the relation's initial permissions.
@@ -1683,11 +1751,44 @@ heap_create_with_catalog(const char *relname,
 	if (relrewrite != InvalidOid)
 		table_close(old_rel, AccessShareLock);
 
+	/*
+	 * If it's temp table, create ENR entry for it when using TSQL dialect.
+	 */
+	if (is_enr)
+	{
+		MemoryContext oldcontext = MemoryContextSwitchTo(CacheMemoryContext);
+		EphemeralNamedRelation enr = palloc0(sizeof(EphemeralNamedRelationData));
+		QueryEnvironment *target_queryEnv = currentQueryEnv;
+
+		enr->md.name = palloc0(strlen(relname) + 1);
+		strncpy(enr->md.name, relname, strlen(relname) + 1);
+		enr->md.reliddesc = relid;
+		enr->md.enrtype = ENR_TSQL_TEMP;
+		enr->md.parent_oid = InvalidOid;
+
+		/*
+		 * For toast tables, register the relation as ENR in the same queryEnv as the parent relation table.
+		 */
+		if (relkind == RELKIND_TOASTVALUE)
+		{
+			Oid parent_rel_oid = get_toast_parent_oid(relname);
+
+			Assert(OidIsValid(parent_rel_oid));
+
+			enr->md.parent_oid = parent_rel_oid;
+			target_queryEnv = find_ENR_queryEnv(parent_rel_oid);
+			Assert(target_queryEnv != NULL);
+		}
+
+		register_ENR(target_queryEnv, enr);
+		MemoryContextSwitchTo(oldcontext);
+	}
+
 	Assert(relid == RelationGetRelid(new_rel_desc));
 
 	new_rel_desc->rd_rel->relrewrite = relrewrite;
 
-	/* Create a pg_type entry for the relation's rowtype, if required */
+	/* Create the row type only when required. */
 	if (create_rowtype)
 	{
 		Oid			new_array_oid;
@@ -1697,8 +1798,31 @@ heap_create_with_catalog(const char *relname,
 		/*
 		 * We'll make an array over the composite type, too.  For largely
 		 * historical reasons, the array type's OID is assigned first.
+		 * 
+		 * For temp tables, we use temp OID assignment code here as well.
 		 */
-		new_array_oid = AssignTypeArrayOid();
+		if (is_enr && UseTempOidBuffer())
+		{
+			Relation	pg_type;
+
+			/* We should not be creating TSQL Temp Tables in pg_upgrade. */
+			Assert(!IsBinaryUpgrade);
+
+			pg_type = table_open(TypeRelationId, AccessShareLock);
+			new_array_oid = GetNewTempOidWithIndex_hook(pg_type, TypeOidIndexId, Anum_pg_type_oid);
+			
+			Assert(!OidIsValid(reltypeid));
+
+			/* 
+			 * We also assign reltypeid here. It would usually be assigned during AddNewRelationType
+			 * if the value provided is InvalidOid. Since we are providing a value, it won't
+			 * try to call GetNewOidWithIndex.
+			 */
+			reltypeid = GetNewTempOidWithIndex_hook(pg_type, TypeOidIndexId, Anum_pg_type_oid);
+			table_close(pg_type, AccessShareLock);
+		}
+		else
+			new_array_oid = AssignTypeArrayOid();
 
 		/*
 		 * Make the pg_type entry for the composite type.  The OID of the
@@ -1819,6 +1943,7 @@ heap_create_with_catalog(const char *relname,
 	 *
 	 * Also, skip this in bootstrap mode, since we don't make dependencies
 	 * while bootstrapping.
+	 * Skip this for ENR too, since we will be searching them in query environment.
 	 */
 	if (relkind != RELKIND_COMPOSITE_TYPE &&
 		relkind != RELKIND_TOASTVALUE &&
@@ -1950,7 +2075,8 @@ DeleteRelationTuple(Oid relid)
 		elog(ERROR, "cache lookup failed for relation %u", relid);
 
 	/* delete the relation tuple from pg_class, and finish up */
-	CatalogTupleDelete(pg_class_desc, &tup->t_self);
+	if (!ENRDropTuple(pg_class_desc, tup))
+		CatalogTupleDelete(pg_class_desc, &tup->t_self);
 
 	ReleaseSysCache(tup);
 
@@ -1986,8 +2112,19 @@ DeleteAttributeTuples(Oid relid)
 							  NULL, 1, key);
 
 	/* Delete all the matching tuples */
-	while ((atttup = systable_getnext(scan)) != NULL)
-		CatalogTupleDelete(attrel, &atttup->t_self);
+
+	/*
+	* ENR cannot handle sysscan while modifying the sysscan->enr_tuplist.
+	* Check the ENR specific code in systable_getnext() for more information.
+	* The enr_tuplist_i increases while list length decreases. It ends up deleting
+	* just half of the list. So we call a function to tell ENR drop then entire attribute list.
+	*/
+	if (scan->enr) {
+		ENRDropCatalogEntry(attrel, relid);
+	} else {
+		while ((atttup = systable_getnext(scan)) != NULL)
+			CatalogTupleDelete(attrel, &atttup->t_self);
+	}
 
 	/* Clean up after the scan */
 	systable_endscan(scan);
@@ -2028,7 +2165,8 @@ DeleteSystemAttributeTuples(Oid relid)
 
 	/* Delete all the matching tuples */
 	while ((atttup = systable_getnext(scan)) != NULL)
-		CatalogTupleDelete(attrel, &atttup->t_self);
+		if (!ENRDropTuple(attrel, atttup))
+			CatalogTupleDelete(attrel, &atttup->t_self);
 
 	/* Clean up after the scan */
 	systable_endscan(scan);
@@ -2213,6 +2351,9 @@ heap_drop_with_catalog(Oid relid)
 	 * Open and lock the relation.
 	 */
 	rel = relation_open(relid, AccessExclusiveLock);
+
+	if (drop_relation_refcnt_hook)
+		drop_relation_refcnt_hook(rel);
 
 	/*
 	 * There can no longer be anyone *else* touching the relation, but we
@@ -2831,6 +2972,9 @@ AddRelationNewConstraints(Relation rel,
 										   false,
 										   true);
 	addNSItemToQuery(pstate, nsitem, true, true, true);
+
+	if (InvokePreAddConstraintsHook)
+		(*InvokePreAddConstraintsHook) (rel, pstate, newColDefaults);
 
 	/*
 	 * Process column default expressions.
@@ -3816,6 +3960,9 @@ cookDefault(ParseState *pstate,
 							format_type_be(atttypid),
 							format_type_be(type_id)),
 					 errhint("You will need to rewrite or cast the expression.")));
+
+		if (handle_type_and_collation_hook)
+			handle_type_and_collation_hook(expr, atttypid, InvalidOid);
 	}
 
 	/*
@@ -3854,6 +4001,18 @@ cookConstraint(ParseState *pstate,
 	 * Take care of collations.
 	 */
 	assign_expr_collations(pstate, expr);
+
+	/*
+	 * If there is a LIKE operation within CHECK constraint, then call the hook to
+	 * transform like node into ilike node for tsql compatibility. Since utility
+	 * statements do not get planned, we invoke a hook here to carry out the
+	 * transformation.
+	 * Note that we cannot guarantee that this hook has not already
+	 * been invoked, but the invoked function must take care of preventing any
+	 * duplicated transformations.
+	 */
+	if(transform_check_constraint_expr_hook)
+		expr = transform_check_constraint_expr_hook(expr);
 
 	/*
 	 * Make sure no outside relations are referred to (this is probably dead
@@ -3956,7 +4115,8 @@ RemoveStatistics(Oid relid, AttrNumber attnum)
 
 	/* we must loop even when attnum != 0, in case of inherited stats */
 	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
-		CatalogTupleDelete(pgstatistic, &tuple->t_self);
+		if (!ENRDropTuple(pgstatistic, tuple))
+			CatalogTupleDelete(pgstatistic, &tuple->t_self);
 
 	systable_endscan(scan);
 

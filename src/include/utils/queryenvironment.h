@@ -15,12 +15,75 @@
 #define QUERYENVIRONMENT_H
 
 #include "access/tupdesc.h"
+#include "access/htup.h"
+#include "access/skey.h"
+#include "catalog/objectaddress.h"
+#include "utils/memutils.h"
+#include "utils/relcache.h"
+#include "storage/sinval.h"
 
 
 typedef enum EphemeralNameRelationType
 {
 	ENR_NAMED_TUPLESTORE,		/* named tuplestore relation; e.g., deltas */
+	ENR_TSQL_TEMP,		/* Temp table created in procedure/function */
 } EphemeralNameRelationType;
+
+/*
+ * Private state of a query environment.
+ */
+struct QueryEnvironment
+{
+	List	   *namedRelList;
+	List	   *dropped_namedRelList;
+	struct QueryEnvironment *retiredNext;
+	struct QueryEnvironment *parentEnv;
+	MemoryContext	memctx;
+	bool		retired;
+	List	   *borrowedTuplestores; /* SPI-owned, active scope only */
+};
+
+typedef enum ENRCatalogTupleType
+{
+	ENR_CATTUP_CLASS = 0,
+	ENR_CATTUP_TYPE,
+	ENR_CATTUP_ARRAYTYPE,
+	ENR_CATTUP_ATTRIBUTE,
+	ENR_CATTUP_CONSTRAINT,
+	ENR_CATTUP_STATISTIC,
+	ENR_CATTUP_STATISTIC_EXT,
+	ENR_CATTUP_STATISTIC_EXT_DATA,
+	ENR_CATTUP_DEPEND,
+	ENR_CATTUP_SHDEPEND,
+	ENR_CATTUP_INDEX,
+	ENR_CATTUP_SEQUENCE,
+	ENR_CATTUP_ATTR_DEF_REL,
+	ENR_CATTUP_END,
+} ENRCatalogTupleType;
+
+typedef enum ENRTupleOperationType
+{
+	ENR_OP_ADD,
+	ENR_OP_UPDATE,
+	ENR_OP_DROP
+} ENRTupleOperationType;
+
+/*
+ * This struct stores all information needed to restore the tuple on ROLLBACK. 
+ */
+typedef struct ENRUncommittedTupleData
+{
+	/* Oid of catalog this this tuple belongs to */
+	Oid							catalog_oid;
+	/* Operation */
+	ENRTupleOperationType		optype;
+	/* A copy of the tuple itself */
+	HeapTuple 					tup;
+	/* Track if this was created in a specific subtransactionid so that it can be rolled back on savepoints. */
+	SubTransactionId subid;
+} ENRUncommittedTupleData;
+
+typedef ENRUncommittedTupleData *ENRUncommittedTuple;
 
 /*
  * Some ephemeral named relations must match some relation (e.g., trigger
@@ -39,6 +102,21 @@ typedef struct EphemeralNamedRelationMetadataData
 
 	EphemeralNameRelationType enrtype;	/* to identify type of relation */
 	double		enrtuples;		/* estimated number of tuples */
+	List		*cattups[ENR_CATTUP_END];
+
+	/* We must ignore transaction semantics for table variables. */
+	bool		is_bbf_temp_table;
+	/* We don't need to track uncommitted ENRs as they would be dropped entirely on ROLLBACK. */
+	bool		is_committed;
+	/* If this ENR is currently being rolled back, don't track changes to it. */
+	bool		in_rollback;
+	/* Track if this was created/dropped in a specific subtransactionid so that it can be rolled back on savepoints. */
+	SubTransactionId created_subid;
+	SubTransactionId dropped_subid;
+	/* List of uncommitted tuples. They must be processed on ROLLBACK, or cleared on commit. */
+	List		*uncommitted_cattups[ENR_CATTUP_END];
+	/* Maintain parent oid for tracking if child objects should follow transactional semantics based on parent nature */
+	Oid			parent_oid;
 } EphemeralNamedRelationMetadataData;
 
 typedef EphemeralNamedRelationMetadataData *EphemeralNamedRelationMetadata;
@@ -51,6 +129,7 @@ typedef struct EphemeralNamedRelationData
 {
 	EphemeralNamedRelationMetadataData md;
 	void	   *reldata;		/* structure for execution-time access to data */
+	LocalTransactionId createdLxid; /* physical creation xact of a T-SQL #table */
 } EphemeralNamedRelationData;
 
 typedef EphemeralNamedRelationData *EphemeralNamedRelation;
@@ -63,12 +142,58 @@ typedef EphemeralNamedRelationData *EphemeralNamedRelation;
  */
 typedef struct QueryEnvironment QueryEnvironment;
 
+extern struct QueryEnvironment *currentQueryEnv;
+extern struct QueryEnvironment *topLevelQueryEnv;
 
 extern QueryEnvironment *create_queryEnv(void);
+extern PGDLLEXPORT QueryEnvironment *create_queryEnv2(MemoryContext cxt, bool top_level);
+extern PGDLLEXPORT void remove_queryEnv(void);
 extern EphemeralNamedRelationMetadata get_visible_ENR_metadata(QueryEnvironment *queryEnv, const char *refname);
 extern void register_ENR(QueryEnvironment *queryEnv, EphemeralNamedRelation enr);
 extern void unregister_ENR(QueryEnvironment *queryEnv, const char *name);
-extern EphemeralNamedRelation get_ENR(QueryEnvironment *queryEnv, const char *name);
+extern PGDLLEXPORT List *get_namedRelList(void);
+extern EphemeralNamedRelation get_ENR(QueryEnvironment *queryEnv, const char *name, bool search);
+extern PGDLLEXPORT EphemeralNamedRelation get_ENR_withoid(QueryEnvironment *queryEnv, Oid oid, EphemeralNameRelationType type, bool recurse);
+extern EphemeralNamedRelation GetENRTempTableWithOid(Oid id, bool recurse);
 extern TupleDesc ENRMetadataGetTupDesc(EphemeralNamedRelationMetadata enrmd);
+extern bool ENRGetSystableScan(Relation rel, Oid indexoid, int nkeys, ScanKey key, List **tuplist, int *tuplist_i, int *tuplist_flags);
+extern bool ENRAddTuple(Relation rel, HeapTuple tup);
+extern bool ENRDropTuple(Relation rel, HeapTuple tup);
+extern bool ENRUpdateTuple(Relation rel, HeapTuple tup);
+extern Oid get_toast_parent_oid(const char *relname);
+extern QueryEnvironment *find_ENR_queryEnv(Oid relid);
+/* Pass NULL to start an OID lookup across active and retired scopes. */
+extern PGDLLEXPORT QueryEnvironment *ENRNextCatalogEnv(QueryEnvironment *env);
+
+extern void ENRDropEntry(Oid id);
+extern PGDLLEXPORT void ENRDropTempTables(QueryEnvironment *queryEnv);
+extern void ENRDrainRetiredScopes(void);
+extern void ENRFinishTransaction(bool commit, SubTransactionId subid);
+extern PGDLLEXPORT bool ENRUseRegularOidAllocator(void);
+extern void ENRDropCatalogEntry(Relation catalog_relation, Oid relid);
+
+/* ENR Rollback functions */
+extern bool ENRTupleIsDropped(Relation rel, HeapTuple tup);
+extern void ENRCommitChanges(QueryEnvironment *queryEnv);
+extern void ENRRollbackChanges(QueryEnvironment *queryEnv);
+extern void ENRRollbackSubtransaction(SubTransactionId subid, QueryEnvironment *queryEnv);
+
+/* Temp Table Cache Inval */
+extern bool SIMessageIsForTempTable(const SharedInvalidationMessage *msg);
+
+/* Various checks */
+extern bool IsTsqlTableVariable(Relation rel);
+extern bool IsTsqlTempTable(char relpersistence);
+extern bool UseTempOidBuffer(void);
+extern bool UseTempOidBufferForOid(Oid relId);
+extern bool has_existing_enr_relations(void);
+
+/* Hooks */
+
+typedef EphemeralNamedRelation (*find_object_in_enr_hook_type) (Oid catalog_oid, Oid object_id, QueryEnvironment *qe);
+extern PGDLLIMPORT find_object_in_enr_hook_type find_object_in_enr_hook;
+
+typedef bool (*is_enr_to_sys_object_dependency_hook_type) (const ObjectAddress *depender, const ObjectAddress *referenced);
+extern PGDLLIMPORT is_enr_to_sys_object_dependency_hook_type is_enr_to_sys_object_dependency_hook;
 
 #endif							/* QUERYENVIRONMENT_H */

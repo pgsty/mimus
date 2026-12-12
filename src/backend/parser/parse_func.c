@@ -30,11 +30,15 @@
 #include "parser/parse_relation.h"
 #include "parser/parse_target.h"
 #include "parser/parse_type.h"
+#include "parser/parser.h"  /* SQL_DIALECT_TSQL */
 #include "utils/builtins.h"
+#include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
 
-
+func_select_candidate_hook_type func_select_candidate_hook = NULL;
+make_fn_arguments_from_stored_proc_probin_hook_type make_fn_arguments_from_stored_proc_probin_hook = NULL;
+report_proc_not_found_error_hook_type report_proc_not_found_error_hook = NULL;
 /* Possible error codes from LookupFuncNameInternal */
 typedef enum
 {
@@ -617,6 +621,9 @@ ParseFuncOrColumn(ParseState *pstate, List *funcname, List *fargs,
 				return retval;
 		}
 
+		if (sql_dialect == SQL_DIALECT_TSQL && report_proc_not_found_error_hook)
+			report_proc_not_found_error_hook(funcname, fargs, argnames, actual_arg_types, nargs, pstate, location, proc_call);
+
 		/*
 		 * No function, and no column either.  Since we're dealing with
 		 * function notation, report "function/procedure does not exist".
@@ -719,7 +726,10 @@ ParseFuncOrColumn(ParseState *pstate, List *funcname, List *fargs,
 				 parser_errposition(pstate, location)));
 
 	/* perform the necessary typecasting of arguments */
-	make_fn_arguments(pstate, fargs, actual_arg_types, declared_arg_types);
+	if(sql_dialect == SQL_DIALECT_TSQL && make_fn_arguments_from_stored_proc_probin_hook != NULL)
+		(*make_fn_arguments_from_stored_proc_probin_hook)(pstate, fargs, actual_arg_types, declared_arg_types, funcid);
+	else
+		make_fn_arguments(pstate, fargs, actual_arg_types, declared_arg_types);
 
 	/*
 	 * If the function isn't actually variadic, forget any VARIADIC decoration
@@ -1201,6 +1211,7 @@ func_select_candidate(int nargs,
 	bool		current_is_preferred;
 	bool		slot_has_preferred_type[FUNC_MAX_ARGS];
 	bool		resolved_unknowns;
+	const char	*dump_restore = GetConfigOption("babelfishpg_tsql.dump_restore", true, false);
 
 	/* protect local fixed-size arrays */
 	if (nargs > FUNC_MAX_ARGS)
@@ -1235,6 +1246,22 @@ func_select_candidate(int nargs,
 			input_base_typeids[i] = UNKNOWNOID;
 			nunknowns++;
 		}
+	}
+
+	/*
+	 * T-SQL allows bidirectional implcit castings (implicit downcasting with precision loss)
+	 * This behavior may cause to find too many multiple candidates.
+	 * If we resolve all the unknwon types but still too many candidates,
+	 * let's try to choose the best candidate by T-SQL precedence rule.
+	 */
+	if (nunknowns == 0 &&
+	    (sql_dialect == SQL_DIALECT_TSQL ||
+	    (dump_restore && strcmp(dump_restore, "on") == 0)) && /* execute hook if dialect is T-SQL or while restoring babelfish database */
+	    func_select_candidate_hook != NULL)
+	{
+		last_candidate = func_select_candidate_hook(NULL, NIL, nargs, input_typeids, candidates, false, false);
+		if (last_candidate)
+			return last_candidate; /* last_candiate->next should be already NULL */
 	}
 
 	/*
@@ -1415,6 +1442,20 @@ func_select_candidate(int nargs,
 		}
 	}
 
+	/*
+	 * unknowns are resolved now.
+	 * let's try to choose the best candidate by T-SQL precedence rule with setting resolved_unknowns.
+	 */
+	if (resolved_unknowns &&
+		(sql_dialect == SQL_DIALECT_TSQL ||
+		(dump_restore && strcmp(dump_restore, "on") == 0)) && /* execute hook if dialect is T-SQL or while restoring babelfish database */
+		func_select_candidate_hook != NULL)
+	{
+		last_candidate = func_select_candidate_hook(NULL, NIL, nargs, input_typeids, candidates, true, false);
+		if (last_candidate)
+			return last_candidate; /* last_candiate->next should be already NULL */
+	}
+
 	if (resolved_unknowns)
 	{
 		/* Strip non-matching candidates */
@@ -1593,6 +1634,7 @@ func_get_detail(List *funcname,
 {
 	FuncCandidateList raw_candidates;
 	FuncCandidateList best_candidate;
+	const char	*dump_restore = GetConfigOption("babelfishpg_tsql.dump_restore", true, false);
 
 	/* initialize output arguments to silence compiler warnings */
 	*funcid = InvalidOid;
@@ -1743,7 +1785,25 @@ func_get_detail(List *funcname,
 			 */
 			else if (ncandidates > 1)
 			{
-				best_candidate = func_select_candidate(nargs,
+				if ((sql_dialect == SQL_DIALECT_TSQL ||
+					(dump_restore && strcmp(dump_restore, "on") == 0)) && /* execute hook if dialect is T-SQL or while restoring babelfish database */
+					func_select_candidate_hook != NULL)
+				{
+					best_candidate = func_select_candidate_hook(funcname, 
+																	fargs, 
+																	nargs, 
+																	argtypes, 
+																	current_candidates,
+																	false,
+																	true);
+				
+					if (best_candidate == NULL)
+						best_candidate = func_select_candidate(nargs,
+														argtypes,
+														current_candidates);
+				}
+				else
+					best_candidate = func_select_candidate(nargs,
 													   argtypes,
 													   current_candidates);
 
@@ -1833,8 +1893,11 @@ func_get_detail(List *funcname,
 			defaults = castNode(List, stringToNode(str));
 			pfree(str);
 
+			/* Use tsql_argdefaults directly if it is not NIL */
+			if (best_candidate->argnumbers != NULL && best_candidate->tsql_argdefaults != NIL)
+				*argdefaults = best_candidate->tsql_argdefaults;
 			/* Delete any unused defaults from the returned list */
-			if (best_candidate->argnumbers != NULL)
+			else if (best_candidate->argnumbers != NULL)
 			{
 				/*
 				 * This is a bit tricky in named notation, since the supplied
@@ -2184,6 +2247,10 @@ funcname_signature_string(const char *funcname, int nargs,
 	int			i;
 
 	initStringInfo(&argbuf);
+
+	if (sql_dialect == SQL_DIALECT_TSQL && remove_db_name_in_schema_hook) {
+		funcname = (*remove_db_name_in_schema_hook)(funcname, "func");
+	}
 
 	appendStringInfo(&argbuf, "%s(", funcname);
 

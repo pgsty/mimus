@@ -25,6 +25,7 @@
 #include "common/hashfn_unstable.h"
 #include "common/logging.h"
 #include "common/string.h"
+#include "dumpall_babel_utils.h"
 #include "connectdb.h"
 #include "dumputils.h"
 #include "fe_utils/string_utils.h"
@@ -185,6 +186,7 @@ main(int argc, char *argv[])
 		{"statistics", no_argument, &with_statistics, 1},
 		{"statistics-only", no_argument, &statistics_only, 1},
 		{"filter", required_argument, NULL, 8},
+		{"bbf-database-name", required_argument, NULL, 30},
 		{"sequence-data", no_argument, &sequence_data, 1},
 		{"restrict-key", required_argument, NULL, 9},
 
@@ -377,6 +379,10 @@ main(int argc, char *argv[])
 				restrict_key = pg_strdup(optarg);
 				appendPQExpBufferStr(pgdumpopts, " --restrict-key ");
 				appendShellString(pgdumpopts, optarg);
+				break;
+
+			case 30:			/* Babelfish virtual database name */
+				bbf_db_name = pg_strdup(optarg);
 				break;
 
 			default:
@@ -628,6 +634,8 @@ main(int argc, char *argv[])
 	fprintf(OPF, "SET standard_conforming_strings = on;\n");
 	fprintf(OPF, "\n");
 
+	dumpBabelRestoreChecks(OPF, conn, binary_upgrade, restrict_key);
+
 	if (!data_only && !statistics_only && !no_schema)
 	{
 		/*
@@ -756,6 +764,9 @@ help(void)
 	printf(_("  --use-set-session-authorization\n"
 			 "                               use SET SESSION AUTHORIZATION commands instead of\n"
 			 "                               ALTER OWNER commands to set ownership\n"));
+	printf(_("  --bbf-database-name=BBF_DBNAME\n"
+			 "                               The name of the Babelfish T-SQL database to selectively\n"
+			 "                               dump T-SQL logins associated with that specific T-SQL database\n"));
 
 	printf(_("\nConnection options:\n"));
 	printf(_("  -d, --dbname=CONNSTR     connect using connection string\n"));
@@ -797,6 +808,7 @@ dropRoles(PGconn *conn)
 						  "FROM %s "
 						  "ORDER BY 1", role_catalog);
 
+	getBabelfishRolesQuery(conn, buf, role_catalog, 1, binary_upgrade);
 	res = executeQuery(conn, buf->data);
 
 	i_rolname = PQfnumber(res, "rolname");
@@ -844,6 +856,7 @@ dumpRoles(PGconn *conn)
 				i_rolcomment,
 				i_is_current_user;
 	int			i;
+	bool		is_bbf_db = isBabelfishDatabase(conn);
 
 	/*
 	 * Notes: rolconfig is dumped later, and pg_authid must be used for
@@ -882,6 +895,7 @@ dumpRoles(PGconn *conn)
 						  "FROM %s "
 						  "ORDER BY 2", role_catalog);
 
+	getBabelfishRolesQuery(conn, buf, role_catalog, 0, binary_upgrade);
 	res = executeQuery(conn, buf->data);
 
 	i_oid = PQfnumber(res, "oid");
@@ -927,6 +941,7 @@ dumpRoles(PGconn *conn)
 							  auth_oid);
 		}
 
+
 		/*
 		 * We dump CREATE ROLE followed by ALTER ROLE to ensure that the role
 		 * will acquire the right properties even if it already exists (ie, it
@@ -940,11 +955,22 @@ dumpRoles(PGconn *conn)
 			appendPQExpBuffer(buf, "CREATE ROLE %s;\n", fmtId(rolename));
 		appendPQExpBuffer(buf, "ALTER ROLE %s WITH", fmtId(rolename));
 
-		if (strcmp(PQgetvalue(res, i, i_rolsuper), "t") == 0)
-			appendPQExpBufferStr(buf, " SUPERUSER");
-		else
-			appendPQExpBufferStr(buf, " NOSUPERUSER");
+		/*
+		 * Since ALTER ROLE command options SUPERUSER/NOSUPERUSER and
+		 * REPLICATION/NOREPLICATION requires superuser permissions, for
+		 * Babelfish Database dump we add another ALTER ROLE command for these
+		 * two options so that other options do not get affected if superuser
+		 * permissions are not present. The second command might throw an error
+		 * in that case but that won't affect the functionality.
+		 */
 
+		if (binary_upgrade || !is_bbf_db)
+		{
+			if (strcmp(PQgetvalue(res, i, i_rolsuper), "t") == 0)
+				appendPQExpBufferStr(buf, " SUPERUSER");
+			else
+				appendPQExpBufferStr(buf, " NOSUPERUSER");
+		}
 		if (strcmp(PQgetvalue(res, i, i_rolinherit), "t") == 0)
 			appendPQExpBufferStr(buf, " INHERIT");
 		else
@@ -965,10 +991,13 @@ dumpRoles(PGconn *conn)
 		else
 			appendPQExpBufferStr(buf, " NOLOGIN");
 
-		if (strcmp(PQgetvalue(res, i, i_rolreplication), "t") == 0)
-			appendPQExpBufferStr(buf, " REPLICATION");
-		else
-			appendPQExpBufferStr(buf, " NOREPLICATION");
+		if (binary_upgrade || !is_bbf_db)
+		{
+			if (strcmp(PQgetvalue(res, i, i_rolreplication), "t") == 0)
+				appendPQExpBufferStr(buf, " REPLICATION");
+			else
+				appendPQExpBufferStr(buf, " NOREPLICATION");
+		}
 
 		if (strcmp(PQgetvalue(res, i, i_rolbypassrls), "t") == 0)
 			appendPQExpBufferStr(buf, " BYPASSRLS");
@@ -999,6 +1028,33 @@ dumpRoles(PGconn *conn)
 			appendPQExpBufferStr(buf, ";\n");
 		}
 
+		if ((!binary_upgrade) && is_bbf_db)
+		{
+			bool is_super = strcmp(PQgetvalue(res, i, i_rolsuper), "t") == 0;
+			bool is_repl = strcmp(PQgetvalue(res, i, i_rolreplication), "t") == 0;
+
+			/*
+			 * (NO)SUPERUSER and (NO)REPLICATION roles can only be granted by a
+			 * superuser and a non-superuser will get an error even if it is trying
+			 * to set NOSUPERUSER or NOREPLICATION role (both of them are default if
+			 * not specified). So to get rid of the unnecessary error with a non-super
+			 * user, we will completely omit the ALTER command if all that we need
+			 * to set is NOSUPERUSER and NOREPLICATION.
+			 */
+			if (is_super || is_repl)
+			{
+				appendPQExpBuffer(buf, "ALTER ROLE %s WITH", fmtId(rolename));
+				if (is_super)
+					appendPQExpBufferStr(buf, " SUPERUSER");
+				else
+					appendPQExpBufferStr(buf, " NOSUPERUSER");
+				if (is_repl)
+					appendPQExpBufferStr(buf, " REPLICATION");
+				else
+					appendPQExpBufferStr(buf, " NOREPLICATION");
+				appendPQExpBufferStr(buf, ";\n");
+			}
+		}
 		if (!no_security_labels)
 			buildShSecLabels(conn, "pg_authid", auth_oid,
 							 "ROLE", rolename,
@@ -1071,6 +1127,12 @@ dumpRoleMembership(PGconn *conn)
 	 */
 	dump_grant_options = (server_version >= 160000);
 
+	/*
+	 * Do not add GRANTED BY clause for Babelfish Database dump.
+	 */
+	if (!binary_upgrade && isBabelfishDatabase(conn))
+		dump_grantors = false;
+
 	/* Generate and execute query. */
 	printfPQExpBuffer(buf, "SELECT ur.rolname AS role, "
 					  "um.rolname AS member, "
@@ -1087,6 +1149,7 @@ dumpRoleMembership(PGconn *conn)
 					  "LEFT JOIN %s ug on ug.oid = a.grantor "
 					  "WHERE NOT (ur.rolname ~ '^pg_' AND um.rolname ~ '^pg_')"
 					  "ORDER BY 1,2,3", role_catalog, role_catalog, role_catalog);
+	getBabelfishRoleMembershipQuery(conn, buf, role_catalog, binary_upgrade);
 	res = executeQuery(conn, buf->data);
 	i_role = PQfnumber(res, "role");
 	i_member = PQfnumber(res, "member");

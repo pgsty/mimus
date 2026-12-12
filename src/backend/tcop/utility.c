@@ -60,6 +60,7 @@
 #include "commands/view.h"
 #include "commands/wait.h"
 #include "miscadmin.h"
+#include "parser/parser.h"
 #include "parser/parse_utilcmd.h"
 #include "postmaster/bgwriter.h"
 #include "postmaster/protocol_extension.h"
@@ -74,6 +75,8 @@ tde_storage_ddl_hook_type tde_storage_ddl_hook = NULL;
 
 /* Hook for plugins to get control in ProcessUtility() */
 ProcessUtility_hook_type ProcessUtility_hook = NULL;
+bbfCustomProcessUtility_hook_type bbfCustomProcessUtility_hook = NULL;
+bbfSelectIntoUtility_hook_type bbfSelectIntoUtility_hook = NULL;
 
 /* local function declarations */
 static int	ClassifyUtilityCommandAsReadOnly(Node *parsetree);
@@ -598,6 +601,10 @@ standard_ProcessUtility(PlannedStmt *pstmt,
 	pstate->p_sourcetext = queryString;
 	pstate->p_queryEnv = queryEnv;
 
+	if(bbfCustomProcessUtility_hook)
+		if((*bbfCustomProcessUtility_hook)(pstate, pstmt, queryString, context, params, qc))
+			return;
+
 	switch (nodeTag(parsetree))
 	{
 			/*
@@ -777,7 +784,12 @@ standard_ProcessUtility(PlannedStmt *pstmt,
 
 		case T_CreatedbStmt:
 			/* no event triggers for global objects */
-			PreventInTransactionBlock(isTopLevel, "CREATE DATABASE");
+			/* In case of TSQL mode, we allow create database from
+			 * transaction blocks to turn batch mode ON by default.
+			 */
+			if (sql_dialect != SQL_DIALECT_TSQL) {
+				PreventInTransactionBlock(isTopLevel, "CREATE DATABASE");
+			}
 			createdb(pstate, (CreatedbStmt *) parsetree);
 			break;
 
@@ -798,7 +810,12 @@ standard_ProcessUtility(PlannedStmt *pstmt,
 
 		case T_DropdbStmt:
 			/* no event triggers for global objects */
-			PreventInTransactionBlock(isTopLevel, "DROP DATABASE");
+			/* In case of TSQL mode, we allow drop database from
+			 * transaction blocks to turn batch mode ON by default.
+			 */
+			if (sql_dialect != SQL_DIALECT_TSQL) {
+				PreventInTransactionBlock(isTopLevel, "DROP DATABASE");
+			}
 			DropDatabase(pstate, (DropdbStmt *) parsetree);
 			break;
 
@@ -1688,8 +1705,14 @@ ProcessUtilitySlow(ParseState *pstate,
 				break;
 
 			case T_CreateTableAsStmt:
-				address = ExecCreateTableAs(pstate, (CreateTableAsStmt *) parsetree,
-											params, queryEnv, qc);
+				{
+					if(sql_dialect == SQL_DIALECT_TSQL && bbfSelectIntoUtility_hook)
+						(*bbfSelectIntoUtility_hook)(pstate, pstmt, queryString, NULL, params, qc, &address);
+					else{
+						address = ExecCreateTableAs(pstate, (CreateTableAsStmt *) parsetree,
+									params, queryEnv, qc);
+					}
+				}
 				break;
 
 			case T_RefreshMatViewStmt:

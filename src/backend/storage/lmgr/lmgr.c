@@ -25,6 +25,7 @@
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "utils/inval.h"
+#include "utils/queryenvironment.h"
 
 
 /*
@@ -335,6 +336,10 @@ CheckRelationLockedByMe(Relation relation, LOCKMODE lockmode, bool orstronger)
 {
 	LOCKTAG		tag;
 
+	/* ENRs are session-local and never locked; simply return true if rel is ENR */
+	if (find_object_in_enr_hook && (*find_object_in_enr_hook) (RelationRelationId, RelationGetRelid(relation), NULL))
+		return true;
+
 	SET_LOCKTAG_RELATION(tag,
 						 relation->rd_lockInfo.lockRelId.dbId,
 						 relation->rd_lockInfo.lockRelId.relId);
@@ -351,6 +356,10 @@ bool
 CheckRelationOidLockedByMe(Oid relid, LOCKMODE lockmode, bool orstronger)
 {
 	LOCKTAG		tag;
+
+	/* ENRs are session-local and never locked; simply return true if rel is ENR */
+	if (find_object_in_enr_hook && (*find_object_in_enr_hook) (RelationRelationId, relid, NULL))
+		return true;
 
 	SetLocktagRelationOid(&tag, relid);
 

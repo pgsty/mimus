@@ -279,6 +279,7 @@ struct config_generic
 	char	   *sourcefile;		/* file current setting is from (NULL if not
 								 * set in config file) */
 	int			sourceline;		/* line in source file */
+	GucStack   *session_stack;	/* stacked prior value at session level */
 
 	/* fields for specific variable types */
 	union
@@ -336,5 +337,17 @@ extern char *config_enum_get_options(const struct config_enum *record,
 									 const char *prefix,
 									 const char *suffix,
 									 const char *separator);
+
+extern void guc_set_string_field(struct config_generic *gconf, char **field, char *newval);
+extern void guc_set_extra_field(struct config_generic *gconf, void **field, void *newval);
+extern void guc_set_stack_value(struct config_generic *gconf, config_var_value *val);
+
+typedef        void (*guc_push_old_value_hook_type) (struct config_generic *gconf, GucAction action);
+
+extern PGDLLEXPORT guc_push_old_value_hook_type guc_push_old_value_hook;
+typedef			void(*validate_set_config_function_hook_type) (char *name, char *value);
+extern PGDLLEXPORT validate_set_config_function_hook_type validate_set_config_function_hook;
+
+extern void babelfish_set_guc_source(struct config_generic *gconf, GucSource newsource);
 
 #endif							/* GUC_TABLES_H */

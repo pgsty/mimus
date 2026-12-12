@@ -59,10 +59,13 @@
 
 #include "postgres.h"
 
+#include <limits.h>
+
 #include "catalog/pg_collation.h"
 #include "catalog/pg_type.h"
 #include "funcapi.h"
 #include "miscadmin.h"
+#include "parser/parser.h"
 #include "nodes/miscnodes.h"
 #include "nodes/nodeFuncs.h"
 #include "regex/regex.h"
@@ -616,6 +619,234 @@ jsonb_path_query_tz(PG_FUNCTION_ARGS)
 }
 
 /*
+ * tsql_openjson_with_get_subjsonb
+ * 		Returns the sub-jsonb object specified by the given json and jsonpath
+ * 		json - input json in UTF-8 encoded text
+ * 		jsonpath - input jsonpath in UTF-8 encoded text
+ */
+Jsonb *
+tsql_openjson_with_get_subjsonb(PG_FUNCTION_ARGS)
+{
+	text			*json_text,
+					*jsonpath_text;
+	Jsonb			*jb,
+					*sub_jb,
+					*vars;
+	JsonPath		*jp;
+	JsonPathItem    jsp;
+	JsonValueList 	found;
+	bool 			islax;
+
+	JsonValueListInit(&found);
+
+	json_text = PG_GETARG_TEXT_PP(0);
+	jb = (Jsonb *) DirectFunctionCall1(jsonb_in, CStringGetDatum(text_to_cstring(json_text)));
+	jsonpath_text = PG_GETARG_TEXT_PP(1);
+	jp = (JsonPath *) DirectFunctionCall1(jsonpath_in, CStringGetDatum(text_to_cstring(jsonpath_text)));
+
+	jspInit(&jsp, jp);
+	if (jsp.type != jpiRoot)
+	{
+		ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR)),
+								errmsg("invalid json path"));
+	}
+
+	/* retrieve sub_jb */
+	vars = (Jsonb *) DirectFunctionCall1(jsonb_in, CStringGetDatum("{}"));
+	(void) executeJsonPath(jp, vars, getJsonPathVariableFromJsonb,
+						   countVariablesFromJsonb,
+						   jb, false, &found, false);
+
+	if (!JsonValueListIsEmpty(&found)) {
+		JsonbValue *jv = JsonValueListHead(&found);
+		/*
+		 * List may contain NULL values
+		 * Need to check before passing to JsonbValueToJsonb
+		 */
+		if(jv)
+			sub_jb = JsonbValueToJsonb(jv);
+		else
+			sub_jb = (Jsonb *) DirectFunctionCall1(jsonb_in, CStringGetDatum("null"));
+	}
+	else
+		sub_jb = (Jsonb *) DirectFunctionCall1(jsonb_in, CStringGetDatum("null"));
+
+	islax = (jp->header & JSONPATH_LAX) != 0;
+	/* check if value is scalar and error/return null if so */
+	if (sub_jb && JB_ROOT_IS_SCALAR(sub_jb) && !islax)
+		ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR),
+								errmsg("Value referenced by JSON path is not an array or object and cannot be opened with OPENJSON.")));
+	return sub_jb;
+}
+
+/*
+ * tsql_openjson_with_columnize
+ * 		Outputs the results of searching the given jsonpath in the given jsonb into a list of strings.
+ * 		jb - the input Jsonb to search
+ * 		col_info - space-separated information about the column definition, including the jsonpath
+ * 			to search for, and column type
+ * 		Example: tsql_openjson_with_columnize('[{"a":1},{"a":2},{"a":3}]', '$.a varchar(5)') ->
+ * 				("1")->("2")->("3")
+ */
+List *
+tsql_openjson_with_columnize(Jsonb *jb, char *col_info)
+{
+	List 			*list;
+	Jsonb			*vars = (Jsonb *) DirectFunctionCall1(jsonb_in, CStringGetDatum("{}"));
+	JsonPath		*jp;
+	JsonValueList 	found;
+	int				col_size = INT_MAX; /* keep track of the column's size if declared */
+
+	/* extract column info */
+	char 	*token,
+			*col_path,
+			*col_type;
+	bool	strict,
+			as,
+			asjson;
+
+	JsonValueListInit(&found);
+
+	col_path = NULL; col_type = NULL; strict = false; as = false; asjson = false;
+	token = strtok(col_info, " ");
+
+	if (strncasecmp(token, "strict", 6) == 0)
+	{
+		strict = true;
+		if(strlen(token) == 6)
+			token = strtok(NULL, " ");
+		else
+			token = token + 6;
+	}
+	else if (strncasecmp(token, "lax", 3) == 0)
+	{
+		strict = false;
+		if(strlen(token) == 3)
+			token = strtok(NULL, " ");
+		else
+			token = token + 3;
+	}
+
+	while (token != NULL)
+	{
+		if (col_path == NULL)
+			col_path = token;
+		else if (col_type == NULL)
+			col_type = token;
+		else if (strncasecmp(token, "AS", 2) == 0)
+			as = true;
+		else if (as && strncasecmp(token, "JSON", 4) == 0)
+			asjson = true;
+		token = strtok(NULL, " ");
+	}
+
+	/* Get column size restriction, if it exists */
+	if (col_type && strlen(col_type) >= 3)
+	{
+		token = strtok(col_type, "(");
+		if (token)
+		{
+			token = strtok(NULL, ")");
+			if (token && atoi(token) > 0)
+				col_size = atoi(token);
+		}
+	}
+
+	if (JB_ROOT_IS_ARRAY(jb))
+	{
+		char *tmp;
+		int len;
+		/* need to replace '$' with '$[*]' */
+		len = 4 + strlen(col_path) + 1;
+		tmp = palloc0(len);
+		snprintf(tmp, len, "$[*]%s", &(col_path[1]));
+		col_path = tmp;
+	}
+	if (strict)
+	{
+		char *tmp;
+		int len;
+		/* Since jsonb_path_query already can interpret strict/lax keywords, just put 'strict' back into the path */
+		len = 7 + strlen(col_path) + 1;
+		tmp = palloc0(len);
+		snprintf(tmp, len, "strict %s", col_path);
+		col_path = tmp;
+	}
+
+	/* get tuple set using executeJsonPath */
+	jp = DatumGetJsonPathP(DirectFunctionCall1(jsonpath_in, CStringGetDatum(col_path)));
+
+	/*
+	 * In case where there is no space between 'strict/lax' and the column path
+	 * jsonpath_in will automatically set the header to strict. We need to change
+	 * the header to prevent unintended 'strict' calls to openjson
+	 */
+	if(!strict)
+		jp->header |= JSONPATH_LAX;
+
+	(void) executeJsonPath(jp, vars, getJsonPathVariableFromJsonb,
+						   countVariablesFromJsonb,
+						   jb, false, &found, false);
+
+	list = NIL;
+	/* go through found and convert values to strings. Truncate as necessary based on col_size */
+	if (!JsonValueListIsEmpty(&found))
+	{
+		JsonValueListIterator it;
+		JsonbValue	*v;
+		JsonValueListInitIterator(&found, &it);
+		while ((v = JsonValueListNext(&it)) != NULL)
+		{
+			Jsonb		*jsonb;
+			char 		*json_str;
+			int			len = 0,
+						numchars = 0;
+
+			if (v == NULL)
+			{
+				list = lappend(list, NULL);
+				continue;
+			}
+			jsonb = JsonbValueToJsonb(v);
+			if (v->type == jbvNull) /* SQL Server treats json nulls as SQL NULLs */
+				jsonb = NULL;
+			else if (IsAJsonbScalar(v))
+				jsonb = (asjson ? NULL : jsonb);
+			else
+				jsonb = (asjson ? jsonb : NULL);
+			if (jsonb != NULL)
+			{
+				json_str = JsonbToCString(NULL, &jsonb->root, VARSIZE(jsonb));
+				if (json_str[0] == '"') /* remove leading and trailing quotes, if they exist */
+					json_str = &json_str[1];
+				while (json_str[len] != '\0' && numchars < col_size) /* process up to col_size number of characters */
+				{
+					len += pg_utf_mblen((unsigned char *) &json_str[len]); /* in SQL Server, JSON inputs are always encoded in UTF-8 or UTF-16 */
+					numchars++;
+				}
+				if (json_str[len-1] == '"')
+				{
+					len--;
+					numchars--;
+				}
+				len++;
+			}
+			/* append either the string value or NULL to the result list */
+			if (jsonb == NULL)
+				list = lappend(list, NULL);
+			else
+			{
+				char *str = palloc0(len);
+				snprintf(str, len, "%s", json_str);
+				list = lappend(list, str);
+			}
+		}
+	}
+
+	return list;
+}
+
+/*
  * jsonb_path_query_array
  *		Executes jsonpath for given jsonb document and returns result as
  *		jsonb array.
@@ -671,7 +902,12 @@ jsonb_path_query_first_internal(FunctionCallInfo fcinfo, bool tz)
 						   jb, !silent, &found, tz);
 
 	if (!JsonValueListIsEmpty(&found))
-		PG_RETURN_JSONB_P(JsonbValueToJsonb(JsonValueListHead(&found)));
+	{
+		if (JsonValueListHead(&found)) /* need to handle case of a null value in the list */
+			PG_RETURN_JSONB_P(JsonbValueToJsonb(JsonValueListHead(&found)));
+		else
+			PG_RETURN_NULL();
+	}
 	else
 		PG_RETURN_NULL();
 }
@@ -924,6 +1160,16 @@ executeItemOptUnwrapTarget(JsonPathExecContext *cxt, JsonPathItem *jsp,
 				bool		singleton = size < 0;
 				bool		hasNext = jspGetNext(jsp, &elem);
 
+				if (JsonbType(jb) != jbvArray && sql_dialect == SQL_DIALECT_TSQL)
+				{
+					if (jspIgnoreStructuralErrors(cxt))
+						break;
+					else
+						RETURN_ERROR(ereport(ERROR,
+									(errcode(ERRCODE_SQL_JSON_ARRAY_NOT_FOUND),
+									errmsg("Property cannot be found on the specified JSON path"))));
+				}
+
 				if (singleton)
 					size = 1;
 
@@ -1068,7 +1314,7 @@ executeItemOptUnwrapTarget(JsonPathExecContext *cxt, JsonPathItem *jsp,
 				{
 					Assert(found);
 
-					if (!jspThrowErrors(cxt))
+					if (sql_dialect != SQL_DIALECT_TSQL && !jspThrowErrors(cxt)) /* in TSQL mode, all errors are immediately reported */
 						return jperError;
 
 					ereport(ERROR,
@@ -1076,6 +1322,13 @@ executeItemOptUnwrapTarget(JsonPathExecContext *cxt, JsonPathItem *jsp,
 							 errmsg("JSON object does not contain key \"%s\"",
 									pnstrdup(key.val.string.val,
 											 key.val.string.len))));
+				}
+				else if (found && sql_dialect == SQL_DIALECT_TSQL)
+				{
+					JsonbValue	null_jbv;
+					null_jbv.type = jbvNull;
+					JsonValueListAppend(found, &null_jbv);
+					res = jperOk;
 				}
 			}
 			else if (unwrap && JsonbType(jb) == jbvArray)

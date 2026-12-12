@@ -131,6 +131,9 @@ _copyA_Const(const A_Const *from)
 			case T_BitString:
 				COPY_STRING_FIELD(val.bsval.bsval);
 				break;
+			case T_TSQL_HexString:
+				COPY_STRING_FIELD(val.hsval.hsval);
+				break;
 			default:
 				elog(ERROR, "unrecognized node type: %d",
 					 (int) nodeTag(&from->val));

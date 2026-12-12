@@ -382,6 +382,7 @@ union ValUnion
 	Boolean		boolval;
 	String		sval;
 	BitString	bsval;
+	TSQL_HexString hsval;
 };
 
 typedef struct A_Const
@@ -551,6 +552,7 @@ typedef struct ResTarget
 	List	   *indirection;	/* subscripts, field names, and '*', or NIL */
 	Node	   *val;			/* the value expression to compute or assign */
 	ParseLoc	location;		/* token location, or -1 if unknown */
+	ParseLoc	name_location;	/* name token location, or -1 if unknown */
 } ResTarget;
 
 /*
@@ -918,6 +920,7 @@ typedef struct PartitionSpec
 	NodeTag		type;
 	PartitionStrategy strategy;
 	List	   *partParams;		/* List of PartitionElems */
+	char		*tsql_partition_scheme;		/* tsql partition scheme name */
 	ParseLoc	location;		/* token location, or -1 if unknown */
 } PartitionSpec;
 
@@ -1330,6 +1333,8 @@ typedef struct RTEPermissionInfo
 	Bitmapset  *selectedCols;	/* columns needing SELECT permission */
 	Bitmapset  *insertedCols;	/* columns needing INSERT permission */
 	Bitmapset  *updatedCols;	/* columns needing UPDATE permission */
+	/* For Babelfish Ownership Chaining support */
+	int			insideView pg_node_attr(equal_ignore, query_jumble_ignore, read_write_ignore, read_as(0));
 } RTEPermissionInfo;
 
 /*
@@ -2124,6 +2129,7 @@ typedef struct InsertStmt
 	WithClause *withClause;		/* WITH clause */
 	OverridingKind override;	/* OVERRIDING clause */
 	bool		returningInternal; /* dialect-generated protocol metadata */
+	Node       *limitCount;		/* used by INSERT TOP in T-SQL*/
 } InsertStmt;
 
 /* ----------------------
@@ -2139,11 +2145,10 @@ typedef struct DeleteStmt
 	ReturningClause *returningClause;	/* RETURNING clause */
 	WithClause *withClause;		/* WITH clause */
 	bool		ignoreFailure;	/* dialect DELETE IGNORE */
+	Node	   *limitCount;		/* used with DELETE TOP in T-SQL */
 } DeleteStmt;
 
 /* ----------------------
- *		Update Statement
- * ----------------------
  */
 typedef struct UpdateStmt
 {
@@ -2155,6 +2160,7 @@ typedef struct UpdateStmt
 	ReturningClause *returningClause;	/* RETURNING clause */
 	WithClause *withClause;		/* WITH clause */
 	bool		ignoreFailure;	/* dialect UPDATE IGNORE */
+	Node	   *limitCount;		/* used with UPDATE TOP in T-SQL */
 } UpdateStmt;
 
 /* ----------------------
@@ -2240,6 +2246,14 @@ typedef struct SelectStmt
 	struct SelectStmt *larg;	/* left child */
 	struct SelectStmt *rarg;	/* right child */
 	/* Eventually add fields for CORRESPONDING spec here */
+
+	/* These fields are used only in SelectStmt with PIVOT keyword */
+	bool	isPivot;
+	struct SelectStmt *srcSql;
+	struct SelectStmt *catSql;
+	List		*value_col_strlist;
+	ColumnRef	*pivotCol;
+	Node		*aggFunc;
 } SelectStmt;
 
 
@@ -2405,6 +2419,7 @@ typedef struct CreateSchemaStmt
 	RoleSpec   *authrole;		/* the owner of the created schema */
 	List	   *schemaElts;		/* schema components (list of parsenodes) */
 	bool		if_not_exists;	/* just do nothing if schema already exists? */
+	int			location;		/* token location, or -1 if unknown */
 } CreateSchemaStmt;
 
 typedef enum DropBehavior
@@ -2509,6 +2524,7 @@ typedef struct AlterTableCmd	/* one subcommand of an ALTER TABLE */
 								 * constraint, or parent table */
 	DropBehavior behavior;		/* RESTRICT or CASCADE for DROP cases */
 	bool		missing_ok;		/* skip error if missing? */
+	char	   *schemaname;
 	bool		recurse;		/* exec-time recursion */
 } AlterTableCmd;
 
@@ -2775,6 +2791,7 @@ typedef struct CreateStmt
 	char	   *tablespacename; /* table space to use, or NULL */
 	char	   *accessMethod;	/* table access method */
 	bool		if_not_exists;	/* just do nothing if it already exists? */
+	bool		tsql_tabletype; /* is this creating a tsql table type? */
 } CreateStmt;
 
 /* ----------
@@ -3895,6 +3912,9 @@ typedef struct ViewStmt
 	bool		replace;		/* replace an existing view? */
 	List	   *options;		/* options from WITH clause */
 	ViewCheckOption withCheckOption;	/* WITH CHECK OPTION */
+	bool        createOrAlter;  /* is query 'create view' or 'create or alter view' or 'alter view' */
+                                /* flag is set in gram-tsql-rule.y and gram.y */
+
 } ViewStmt;
 
 /* ----------------------

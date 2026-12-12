@@ -25,6 +25,7 @@
 #include "access/attmap.h"
 #include "utils/builtins.h"
 
+called_for_tsql_itvf_func_hook_type called_for_tsql_itvf_func_hook = NULL;
 
 static bool check_attrmap_match(TupleDesc indesc,
 								TupleDesc outdesc,
@@ -110,8 +111,10 @@ build_attrmap_by_position(TupleDesc indesc,
 			nincols++;
 
 			/* Found matching column, now check type */
-			if (outatt->atttypid != inatt->atttypid ||
-				(outatt->atttypmod != inatt->atttypmod && outatt->atttypmod >= 0))
+			/* skip check type if it is for tsql inline table valued function */
+			if ((outatt->atttypid != inatt->atttypid ||
+				(outatt->atttypmod != inatt->atttypmod && outatt->atttypmod >= 0)) &&
+				!(called_for_tsql_itvf_func_hook && called_for_tsql_itvf_func_hook()))
 				ereport(ERROR,
 						(errcode(ERRCODE_DATATYPE_MISMATCH),
 						 errmsg_internal("%s", _(msg)),
@@ -299,6 +302,12 @@ check_attrmap_match(TupleDesc indesc,
 	{
 		CompactAttribute *inatt = TupleDescCompactAttr(indesc, i);
 		CompactAttribute *outatt;
+		/*
+		 * APG needs member variable atttypid, and hence we need to get the entire form data
+		 * and not just the compact attributes
+		 */
+		Form_pg_attribute inatt_form_attributes = TupleDescAttr(indesc, i);
+		Form_pg_attribute outatt_form_attributes = TupleDescAttr(outdesc, i);
 
 		/*
 		 * If the input column has a missing attribute, we need a conversion.
@@ -306,11 +315,18 @@ check_attrmap_match(TupleDesc indesc,
 		if (inatt->atthasmissing)
 			return false;
 
+		/**
+		 * for tsql inline table valued function, we need a cast
+		 */
+		if ((called_for_tsql_itvf_func_hook && called_for_tsql_itvf_func_hook())
+		 	&& (inatt_form_attributes->atttypid != outatt_form_attributes->atttypid ||
+			inatt_form_attributes->atttypmod != outatt_form_attributes->atttypmod))
+			return false;
+
 		if (attrMap->attnums[i] == (i + 1))
 			continue;
 
 		outatt = TupleDescCompactAttr(outdesc, i);
-
 		/*
 		 * If it's a dropped column and the corresponding input column is also
 		 * dropped, we don't need a conversion.  However, attlen and

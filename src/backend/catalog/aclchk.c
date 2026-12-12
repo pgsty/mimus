@@ -74,6 +74,7 @@
 #include "nodes/makefuncs.h"
 #include "parser/parse_func.h"
 #include "parser/parse_type.h"
+#include "parser/parser.h"
 #include "storage/lmgr.h"
 #include "utils/acl.h"
 #include "utils/aclchk_internal.h"
@@ -170,7 +171,9 @@ static void recordExtensionInitPriv(Oid objoid, Oid classoid, int objsubid,
 static void recordExtensionInitPrivWorker(Oid objoid, Oid classoid, int objsubid,
 										  Acl *new_acl);
 
-
+tsql_has_linked_srv_permissions_hook_type tsql_has_linked_srv_permissions_hook = NULL;
+bbf_execute_grantstmt_as_dbsecadmin_hook_type bbf_execute_grantstmt_as_dbsecadmin_hook = NULL;
+pltsql_allow_storing_init_privs_hook_type pltsql_allow_storing_init_privs_hook = NULL;
 /*
  * If is_grant is true, adds the given privileges for the list of
  * grantees to the existing old_acl.  If is_grant is false, the
@@ -1691,6 +1694,11 @@ ExecGrant_Attribute(InternalGrant *istmt, Oid relOid, const char *relname,
 
 	pfree(merged_acl);
 
+	if (bbf_execute_grantstmt_as_dbsecadmin_hook)
+	{
+		(*bbf_execute_grantstmt_as_dbsecadmin_hook) (OBJECT_COLUMN, relOid, ownerId, col_privileges, &grantorId, &avail_goptions);
+	}
+
 	/*
 	 * Restrict the privileges to what we can actually grant, and emit the
 	 * standards-mandated warning and error messages.  Note: we don't track
@@ -1796,8 +1804,12 @@ ExecGrant_Relation(InternalGrant *istmt)
 		Oid			ownerId;
 		HeapTuple	tuple;
 		ListCell   *cell_colprivs;
+		bool		is_enr = (sql_dialect == SQL_DIALECT_TSQL && get_ENR_withoid(currentQueryEnv, relOid, ENR_TSQL_TEMP, false));
 
-		tuple = SearchSysCacheLocked1(RELOID, ObjectIdGetDatum(relOid));
+		if (is_enr)
+			tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relOid));
+		else
+			tuple = SearchSysCacheLocked1(RELOID, ObjectIdGetDatum(relOid));
 		if (!HeapTupleIsValid(tuple))
 			elog(ERROR, "cache lookup failed for relation %u", relOid);
 		pg_class_tuple = (Form_pg_class) GETSTRUCT(tuple);
@@ -1972,6 +1984,11 @@ ExecGrant_Relation(InternalGrant *istmt)
 					break;
 			}
 
+			if (bbf_execute_grantstmt_as_dbsecadmin_hook)
+			{
+				(*bbf_execute_grantstmt_as_dbsecadmin_hook) (objtype, relOid, ownerId, this_privileges, &grantorId, &avail_goptions);
+			}
+
 			/*
 			 * Restrict the privileges to what we can actually grant, and emit
 			 * the standards-mandated warning and error messages.
@@ -2009,7 +2026,8 @@ ExecGrant_Relation(InternalGrant *istmt)
 										 values, nulls, replaces);
 
 			CatalogTupleUpdate(relation, &newtuple->t_self, newtuple);
-			UnlockTuple(relation, &tuple->t_self, InplaceUpdateTupleLock);
+			if (!is_enr)
+				UnlockTuple(relation, &tuple->t_self, InplaceUpdateTupleLock);
 
 			/* Update initial privileges for extensions */
 			recordExtensionInitPriv(relOid, RelationRelationId, 0, new_acl);
@@ -2022,7 +2040,7 @@ ExecGrant_Relation(InternalGrant *istmt)
 
 			pfree(new_acl);
 		}
-		else
+		else if (!is_enr)
 			UnlockTuple(relation, &tuple->t_self, InplaceUpdateTupleLock);
 
 		/*
@@ -2136,10 +2154,20 @@ ExecGrant_common(InternalGrant *istmt, Oid classid, AclMode default_privs,
 		int			nnewmembers;
 		Oid		   *oldmembers;
 		Oid		   *newmembers;
+		bool		is_enr = (sql_dialect == SQL_DIALECT_TSQL && get_ENR_withoid(currentQueryEnv, objectid, ENR_TSQL_TEMP, false));
 
-		tuple = SearchSysCacheLocked1(cacheid, ObjectIdGetDatum(objectid));
+
+		/*
+		 * Exclude objects ENR that are not backed by storage since the logic in
+		 * SearchSysCacheLocked1 to lock tuples does not apply.
+		 */
+		if (is_enr)
+			tuple = SearchSysCache1(cacheid, ObjectIdGetDatum(objectid));
+		else
+			tuple = SearchSysCacheLocked1(cacheid, ObjectIdGetDatum(objectid));
 		if (!HeapTupleIsValid(tuple))
 			elog(ERROR, "cache lookup failed for %s %u", get_object_class_descr(classid), objectid);
+
 
 		/*
 		 * Additional object-type-specific checks
@@ -2177,6 +2205,11 @@ ExecGrant_common(InternalGrant *istmt, Oid classid, AclMode default_privs,
 							old_acl, ownerId,
 							&grantorId, &avail_goptions);
 
+		if (bbf_execute_grantstmt_as_dbsecadmin_hook)
+		{
+			(*bbf_execute_grantstmt_as_dbsecadmin_hook) (get_object_type(classid, objectid), objectid, ownerId, istmt->privileges, &grantorId, &avail_goptions);
+		}
+
 		nameDatum = SysCacheGetAttrNotNull(cacheid, tuple,
 										   get_object_attnum_name(classid));
 
@@ -2213,7 +2246,8 @@ ExecGrant_common(InternalGrant *istmt, Oid classid, AclMode default_privs,
 									 nulls, replaces);
 
 		CatalogTupleUpdate(relation, &newtuple->t_self, newtuple);
-		UnlockTuple(relation, &tuple->t_self, InplaceUpdateTupleLock);
+		if (!is_enr)
+			UnlockTuple(relation, &tuple->t_self, InplaceUpdateTupleLock);
 
 		/* Update initial privileges for extensions */
 		recordExtensionInitPriv(objectid, classid, 0, new_acl);
@@ -3068,6 +3102,15 @@ object_aclmask_ext(Oid classid, Oid objectid, Oid roleid,
 			return pg_type_aclmask_ext(objectid, roleid, mask, how,
 									   is_missing);
 	}
+
+	/*
+	 * Additionally if the babelfishpg_tsql extension is loaded, and if the current
+	 * session user is sysadmin of babelfish db then we can also bypass permission
+	 * checks for a foreign data wrapper for such a user
+	 */
+	if (classid == ForeignDataWrapperRelationId &&
+		tsql_has_linked_srv_permissions_hook && (*tsql_has_linked_srv_permissions_hook)(roleid))
+		return mask;
 
 	/* Even more special cases */
 	Assert(classid != RelationRelationId);	/* should use pg_class_acl* */
@@ -4619,6 +4662,9 @@ recordExtensionInitPriv(Oid objoid, Oid classoid, int objsubid, Acl *new_acl)
 	 * object and therefore we need to record them.
 	 */
 	if (!creating_extension && !binary_upgrade_record_init_privs)
+		return;
+
+	if (pltsql_allow_storing_init_privs_hook && !((*pltsql_allow_storing_init_privs_hook)(objoid, classoid, objsubid)))
 		return;
 
 	recordExtensionInitPrivWorker(objoid, classoid, objsubid, new_acl);

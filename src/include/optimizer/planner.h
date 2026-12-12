@@ -30,7 +30,19 @@ typedef PlannedStmt *(*planner_hook_type) (Query *parse,
 										   int cursorOptions,
 										   ParamListInfo boundParams,
 										   ExplainState *es);
-extern PGDLLIMPORT planner_hook_type planner_hook;
+extern PGDLLEXPORT planner_hook_type planner_hook;
+
+/* Hook for plugins to transform qual nodes in planner */
+typedef Node* (*planner_node_transformer_hook_type) (PlannerInfo *root,
+												  	 Node *expr,
+												  	 int kind);
+extern PGDLLEXPORT planner_node_transformer_hook_type planner_node_transformer_hook;
+
+/* Hook for plugins to simplify constant expressions in planner */
+typedef Node* (*eval_const_expressions_in_preprocess_hook_type) (PlannerInfo *root,
+												  				 Node *expr,
+												  				 int kind);
+extern PGDLLEXPORT eval_const_expressions_in_preprocess_hook_type eval_const_expressions_in_preprocess_hook;
 
 /* Hook for plugins to get control after PlannerGlobal is initialized */
 typedef void (*planner_setup_hook_type) (PlannerGlobal *glob, Query *parse,

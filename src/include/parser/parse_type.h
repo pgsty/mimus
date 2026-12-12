@@ -58,4 +58,25 @@ extern bool parseTypeString(const char *str, Oid *typeid_p, int32 *typmod_p,
 /* true if typeid is composite, or domain over composite, but not RECORD */
 #define ISCOMPLEX(typeid) (typeOrDomainTypeRelid(typeid) != InvalidOid)
 
+/* Hook to check/setup default typmod for sys.(N)(VAR)CHAR datatypes. */
+typedef void (*check_or_set_default_typmod_hook_type)(TypeName * typeName, int32 *typmod, bool is_cast);
+extern PGDLLEXPORT check_or_set_default_typmod_hook_type check_or_set_default_typmod_hook;
+
+/*
+ * Hook to check whether variable length datatypes like numeric, decimal, time, datetime2, datetimeoffset
+ * are declared with permissible datalength at the time of table or stored procedure creation
+ */
+typedef void (*validate_var_datatype_scale_hook_type)(const TypeName *typeName, Type typ);
+extern PGDLLEXPORT validate_var_datatype_scale_hook_type validate_var_datatype_scale_hook;
+
+typedef Oid (*handle_default_collation_hook_type) (Type typ, bool handle_pg_type);
+extern PGDLLEXPORT handle_default_collation_hook_type handle_default_collation_hook;
+
+/*
+ * Hook to find oid of typmodin function for a given domain which is essentially same as
+ * the oid of it's basetype's typmodin function.
+ */
+typedef Oid (*get_domain_typmodin_hook_type) (Type typ);
+extern PGDLLIMPORT get_domain_typmodin_hook_type get_domain_typmodin_hook;
+
 #endif							/* PARSE_TYPE_H */

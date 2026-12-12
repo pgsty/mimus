@@ -1461,7 +1461,7 @@ heap_prune_satisfies_vacuum(PruneState *prstate, HeapTuple tup)
 	HTSV_Result res;
 	TransactionId dead_after;
 
-	res = HeapTupleSatisfiesVacuumHorizon(tup, prstate->buffer, &dead_after);
+	res = HeapTupleSatisfiesVacuumHorizon(prstate->relation, tup, prstate->buffer, &dead_after);
 
 	if (res != HEAPTUPLE_RECENTLY_DEAD)
 		return res;

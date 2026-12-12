@@ -53,6 +53,7 @@
 #include "optimizer/tlist.h"
 #include "parser/analyze.h"
 #include "parser/parse_agg.h"
+#include "parser/parser.h"      /* only needed for GUC variables */
 #include "parser/parse_clause.h"
 #include "parser/parse_relation.h"
 #include "parser/parsetree.h"
@@ -72,6 +73,8 @@ bool		enable_distinct_reordering = true;
 
 /* Hook for plugins to get control in planner() */
 planner_hook_type planner_hook = NULL;
+/* Hook for plugins to transform qual nodes in planner */
+planner_node_transformer_hook_type planner_node_transformer_hook = NULL;
 
 /* Hook for plugins to get control after PlannerGlobal is initialized */
 planner_setup_hook_type planner_setup_hook = NULL;
@@ -81,6 +84,8 @@ planner_shutdown_hook_type planner_shutdown_hook = NULL;
 
 /* Hook for plugins to get control when grouping_planner() plans upper rels */
 create_upper_paths_hook_type create_upper_paths_hook = NULL;
+/* Hook for plugins to flag whether parameters are dynamic */
+eval_const_expressions_in_preprocess_hook_type eval_const_expressions_in_preprocess_hook = NULL;
 
 
 /* Expression kind codes for preprocess_expression */
@@ -1034,6 +1039,9 @@ subquery_planner(PlannerGlobal *glob, Query *parse, char *plan_name,
 
 	preprocess_qual_conditions(root, (Node *) parse->jointree);
 
+	if(planner_node_transformer_hook)
+		parse->havingQual = planner_node_transformer_hook(root, parse->havingQual, EXPRKIND_QUAL);
+
 	parse->havingQual = preprocess_expression(root, parse->havingQual,
 											  EXPRKIND_QUAL);
 
@@ -1425,6 +1433,9 @@ preprocess_expression(PlannerInfo *root, Node *expr, int kind)
 		  kind == EXPRKIND_TABLEFUNC))
 		expr = flatten_join_alias_vars(root, root->parse, expr);
 
+	if(EXPRKIND_TARGET == kind && planner_node_transformer_hook)
+		expr = planner_node_transformer_hook(root, expr, kind);
+
 	/*
 	 * Simplify constant expressions.  For function RTEs, this was already
 	 * done by preprocess_function_rtes.  (But note we must do it again for
@@ -1445,7 +1456,12 @@ preprocess_expression(PlannerInfo *root, Node *expr, int kind)
 	 * with AND directly under AND, nor OR directly under OR.
 	 */
 	if (kind != EXPRKIND_RTFUNC)
-		expr = eval_const_expressions(root, expr);
+	{
+		if (eval_const_expressions_in_preprocess_hook)
+			expr = eval_const_expressions_in_preprocess_hook(root, expr, kind);
+		else
+			expr = eval_const_expressions(root, expr);
+	}
 
 	/*
 	 * If it's a qual or havingQual, canonicalize it.
@@ -1526,6 +1542,9 @@ preprocess_qual_conditions(PlannerInfo *root, Node *jtnode)
 		foreach(l, f->fromlist)
 			preprocess_qual_conditions(root, lfirst(l));
 
+		if(planner_node_transformer_hook)
+			f->quals = planner_node_transformer_hook(root, f->quals, EXPRKIND_QUAL);
+
 		f->quals = preprocess_expression(root, f->quals, EXPRKIND_QUAL);
 	}
 	else if (IsA(jtnode, JoinExpr))
@@ -1534,6 +1553,9 @@ preprocess_qual_conditions(PlannerInfo *root, Node *jtnode)
 
 		preprocess_qual_conditions(root, j->larg);
 		preprocess_qual_conditions(root, j->rarg);
+
+		if(planner_node_transformer_hook)
+			j->quals = planner_node_transformer_hook(root, j->quals, EXPRKIND_QUAL);
 
 		j->quals = preprocess_expression(root, j->quals, EXPRKIND_QUAL);
 	}
@@ -3079,6 +3101,12 @@ limit_needed(Query *parse)
 			/* NULL indicates LIMIT ALL, ie, no limit */
 			if (!((Const *) node)->constisnull)
 				return true;	/* LIMIT with a constant value */
+
+			/* TOP (NULL) in TSQL mode should throw error */
+			if (sql_dialect == SQL_DIALECT_TSQL)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE),
+						 errmsg("A TOP or FETCH clause contains an invalid value.")));
 		}
 		else
 			return true;		/* non-constant LIMIT */

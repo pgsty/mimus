@@ -255,6 +255,25 @@ readBitmapset(void)
 
 #include "readfuncs.funcs.c"
 
+static CoalesceExpr *
+_readCoalesceExpr(void)
+{
+	READ_LOCALS(CoalesceExpr);
+
+	READ_OID_FIELD(coalescetype);
+	READ_OID_FIELD(coalescecollid);
+	READ_NODE_FIELD(args);
+	/* Earlier Mimus writers emitted this field even when it was false. */
+	token = pg_strtok_peek(&length);
+	if (token && length == sizeof(":tsql_is_null") - 1 &&
+		strncmp(token, ":tsql_is_null", length) == 0)
+	{
+		READ_BOOL_FIELD(tsql_is_null);
+	}
+	READ_LOCATION_FIELD(location);
+	READ_DONE();
+}
+
 /* Follow PG19's stored-query layout, with optional trailing dialect flags.
  * Native stored rules and SQL function bodies default to native semantics. */
 static OnConflictExpr *
@@ -370,6 +389,9 @@ _readA_Const(void)
 				break;
 			case T_BitString:
 				memcpy(&local_node->val, tmp, sizeof(BitString));
+				break;
+			case T_TSQL_HexString:
+				memcpy(&local_node->val, tmp, sizeof(TSQL_HexString));
 				break;
 			default:
 				elog(ERROR, "unrecognized node type: %d",

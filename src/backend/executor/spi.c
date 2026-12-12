@@ -23,6 +23,7 @@
 #include "commands/trigger.h"
 #include "executor/executor.h"
 #include "executor/spi_priv.h"
+#include "parser/parser.h"
 #include "tcop/pquery.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
@@ -1717,6 +1718,7 @@ SPI_cursor_open_internal(const char *name, SPIPlanPtr plan,
 		if (list_length(stmt_list) == 1 &&
 			linitial_node(PlannedStmt, stmt_list)->commandType != CMD_UTILITY &&
 			linitial_node(PlannedStmt, stmt_list)->rowMarks == NIL &&
+			!(sql_dialect == SQL_DIALECT_TSQL && linitial_node(PlannedStmt, stmt_list)->parallelModeNeeded) &&
 			ExecSupportsBackwardScan(linitial_node(PlannedStmt, stmt_list)->planTree))
 			portal->cursorOptions |= CURSOR_OPT_SCROLL;
 		else
@@ -1870,6 +1872,21 @@ void
 SPI_scroll_cursor_move(Portal portal, FetchDirection direction, long count)
 {
 	_SPI_cursor_operation(portal, direction, count, None_Receiver);
+}
+
+
+/*
+ * SPI_scroll_cursor_fetch_dest()
+ *
+ *	Fetch rows in a scrollable cursor
+ */
+void
+SPI_scroll_cursor_fetch_dest(Portal portal, FetchDirection direction, long count,
+							 DestReceiver *receiver)
+{
+	_SPI_cursor_operation(portal,
+						  direction, count, receiver);
+	/* we know that the DestSPI receiver doesn't need a destroy call */
 }
 
 
@@ -2437,8 +2454,15 @@ _SPI_execute_plan(SPIPlanPtr plan, const SPIExecuteOptions *options,
 	 * not inside a subtransaction.  The latter two tests match whether
 	 * _SPI_commit() would allow a commit; see there for more commentary.
 	 */
-	allow_nonatomic = options->allow_nonatomic &&
-		!_SPI_current->atomic && !IsSubTransaction();
+	if (check_pltsql_support_tsql_transactions_hook && (*check_pltsql_support_tsql_transactions_hook)())
+	{
+		allow_nonatomic = options->allow_nonatomic && !_SPI_current->atomic;
+	}
+	else
+	{
+		allow_nonatomic = options->allow_nonatomic &&
+			!_SPI_current->atomic && !IsSubTransaction();
+	}
 
 	/*
 	 * Setup error traceback support for ereport()
@@ -2662,8 +2686,14 @@ _SPI_execute_plan(SPIPlanPtr plan, const SPIExecuteOptions *options,
 						goto fail;
 					}
 				}
-				else if (IsA(stmt->utilityStmt, TransactionStmt))
+				else if (IsA(stmt->utilityStmt, TransactionStmt) &&
+						 sql_dialect != SQL_DIALECT_TSQL)
 				{
+					/*
+					 * Allow transaction only for TSQL mode
+					 * This code path is used by do block
+					 * and procedure execution
+					 */
 					my_res = SPI_ERROR_TRANSACTION;
 					goto fail;
 				}
@@ -3305,7 +3335,7 @@ _SPI_find_ENR_by_name(const char *name)
 	if (_SPI_current->queryEnv == NULL)
 		return NULL;
 
-	return get_ENR(_SPI_current->queryEnv, name);
+	return get_ENR(_SPI_current->queryEnv, name, false);
 }
 
 /*
@@ -3335,8 +3365,12 @@ SPI_register_relation(EphemeralNamedRelation enr)
 		res = SPI_ERROR_REL_DUPLICATE;
 	else
 	{
-		if (_SPI_current->queryEnv == NULL)
-			_SPI_current->queryEnv = create_queryEnv();
+		if (_SPI_current->queryEnv == NULL) {
+			if (sql_dialect == SQL_DIALECT_TSQL)
+				_SPI_current->queryEnv = currentQueryEnv;
+			else
+				_SPI_current->queryEnv = create_queryEnv();
+		}
 
 		register_ENR(_SPI_current->queryEnv, enr);
 		res = SPI_OK_REL_REGISTER;
@@ -3407,6 +3441,7 @@ SPI_register_trigger_data(TriggerData *tdata)
 		enr->md.enrtype = ENR_NAMED_TUPLESTORE;
 		enr->md.enrtuples = tuplestore_tuple_count(tdata->tg_newtable);
 		enr->reldata = tdata->tg_newtable;
+		enr->md.parent_oid = InvalidOid;
 		rc = SPI_register_relation(enr);
 		if (rc != SPI_OK_REL_REGISTER)
 			return rc;
@@ -3424,10 +3459,75 @@ SPI_register_trigger_data(TriggerData *tdata)
 		enr->md.enrtype = ENR_NAMED_TUPLESTORE;
 		enr->md.enrtuples = tuplestore_tuple_count(tdata->tg_oldtable);
 		enr->reldata = tdata->tg_oldtable;
+		enr->md.parent_oid = InvalidOid;
 		rc = SPI_register_relation(enr);
 		if (rc != SPI_OK_REL_REGISTER)
 			return rc;
 	}
 
 	return SPI_OK_TD_REGISTER;
+}
+
+/*
+ * Enable internal transaction mode for whole connection duration
+ */
+void
+SPI_setCurrentInternalTxnMode(bool mode)
+{
+	_SPI_current->internal_xact = mode;
+}
+
+int
+SPI_get_depth(void)
+{
+	return _SPI_connected;
+}
+
+/*
+ * Modified version of SPI_finish for Babelfish, which safely handles
+ * the case where the current SPI connection was not fully initialized.
+ * For fully initialized connections, delegates to SPI_finish.
+ */
+int
+SPI_finish_safe(void)
+{
+	/* Check if there is an active SPI connection */
+	if (_SPI_current == NULL)
+		return SPI_ERROR_UNCONNECTED;
+
+	/* Fully initialized */
+	if (_SPI_current->procCxt != NULL &&
+		_SPI_current->execCxt != NULL)
+	{
+		return SPI_finish();
+	}
+	
+	if (_SPI_current->internal_xact)
+    	elog(FATAL, "SPI_finish_safe: unexpected state - partially initialized SPI connection should not have internal_xact set");
+
+	/* Clean up any partially allocated context */
+	if (_SPI_current->execCxt)
+	{
+		MemoryContextDelete(_SPI_current->execCxt);
+		_SPI_current->execCxt = NULL;
+	}
+	if (_SPI_current->procCxt)
+	{
+		MemoryContextDelete(_SPI_current->procCxt);
+		_SPI_current->procCxt = NULL;
+	}
+
+	/* Restore outer API variables */
+	SPI_processed = _SPI_current->outer_processed;
+	SPI_tuptable = _SPI_current->outer_tuptable;
+	SPI_result = _SPI_current->outer_result;
+
+	/* Pop the stack */
+	_SPI_connected--;
+	if (_SPI_connected < 0)
+		_SPI_current = NULL;
+	else
+		_SPI_current = &(_SPI_stack[_SPI_connected]);
+
+	return SPI_OK_FINISH;
 }

@@ -16,6 +16,7 @@
 
 #include "access/htup_details.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_collation.h"
 #include "catalog/pg_type.h"
 #include "lib/stringinfo.h"
 #include "nodes/makefuncs.h"
@@ -29,6 +30,10 @@
 static int32 typenameTypeMod(ParseState *pstate, const TypeName *typeName,
 							 Type typ);
 
+check_or_set_default_typmod_hook_type check_or_set_default_typmod_hook = NULL;
+validate_var_datatype_scale_hook_type validate_var_datatype_scale_hook = NULL;
+handle_default_collation_hook_type handle_default_collation_hook = NULL;
+get_domain_typmodin_hook_type get_domain_typmodin_hook = NULL;
 
 /*
  * LookupTypeName
@@ -357,6 +362,12 @@ typenameTypeMod(ParseState *pstate, const TypeName *typeName, Type typ)
 
 	typmodin = ((Form_pg_type) GETSTRUCT(typ))->typmodin;
 
+	/*
+	 * Find the OID of domain's typmodin function, which is same as its basetype's typmodin OID.
+	 */
+	if (get_domain_typmodin_hook)
+		typmodin = (*get_domain_typmodin_hook)(typ);
+
 	if (typmodin == InvalidOid)
 		ereport(ERROR,
 				(errcode(ERRCODE_SYNTAX_ERROR),
@@ -410,6 +421,13 @@ typenameTypeMod(ParseState *pstate, const TypeName *typeName, Type typ)
 					 parser_errposition(pstate, typeName->location)));
 		datums[n++] = CStringGetDatum(cstr);
 	}
+
+	/*
+	 * Checks whether variable length datatypes like numeric, decimal, time, datetime2, datetimeoffset
+	 * are declared with permissible datalength at the time of table or stored procedure creation
+	 */
+	if (validate_var_datatype_scale_hook)
+			(*validate_var_datatype_scale_hook)(typeName, typ);
 
 	arrtypmod = construct_array_builtin(datums, n, CSTRINGOID);
 
@@ -642,6 +660,12 @@ typeTypeCollation(Type typ)
 	Form_pg_type typtup;
 
 	typtup = (Form_pg_type) GETSTRUCT(typ);
+
+	if (handle_default_collation_hook)
+	{
+		return (*handle_default_collation_hook)(typ, false);
+	}
+
 	return typtup->typcollation;
 }
 

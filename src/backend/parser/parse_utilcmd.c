@@ -64,6 +64,7 @@
 #include "rewrite/rewriteManip.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/partcache.h"
 #include "utils/rel.h"
@@ -71,6 +72,11 @@
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 
+/* Hook for pltsql plugin */
+pltsql_identity_datatype_hook_type pltsql_identity_datatype_hook = NULL;
+pltsql_unique_constraint_nulls_ordering_hook_type pltsql_unique_constraint_nulls_ordering_hook = NULL;
+post_transform_column_definition_hook_type post_transform_column_definition_hook = NULL;
+post_transform_table_definition_hook_type post_transform_table_definition_hook = NULL;
 
 /* State shared by transformCreateStmt and its subroutines */
 typedef struct
@@ -370,6 +376,12 @@ transformCreateStmt(CreateStmt *stmt, const char *queryString)
 	 * because the table is new therefore empty. Not so for foreign tables.
 	 */
 	transformCheckConstraints(&cxt, !cxt.isforeign);
+
+	/* BABEL-7225: skip hook for internal partition child tables */
+	if (post_transform_table_definition_hook && stmt->partbound == NULL)
+	{
+		(* post_transform_table_definition_hook) (cxt.pstate, cxt.relation, cxt.relation->relname, &cxt.alist);
+	}
 
 	/*
 	 * Output results.
@@ -866,6 +878,9 @@ transformColumnDefinition(CreateStmtContext *cxt, ColumnDef *column)
 											 true, false,
 											 NULL, NULL);
 
+					if (pltsql_identity_datatype_hook)
+						(* pltsql_identity_datatype_hook) (cxt->pstate, column);
+
 					column->identity = constraint->generated_when;
 					saw_identity = true;
 
@@ -1033,6 +1048,9 @@ transformColumnDefinition(CreateStmtContext *cxt, ColumnDef *column)
 
 		cxt->alist = lappend(cxt->alist, stmt);
 	}
+
+	if (sql_dialect == SQL_DIALECT_TSQL && post_transform_column_definition_hook)
+		(* post_transform_column_definition_hook) (cxt->pstate, cxt->relation, column, &cxt->alist);
 }
 
 /*
@@ -2435,6 +2453,7 @@ transformIndexConstraint(Constraint *constraint, CreateStmtContext *cxt)
 		oidvector  *indclass;
 		Datum		indclassDatum;
 		int			i;
+		bool		bbf_dump_restore = IsBabelfishDumpRestore();
 
 		/* Grammar should not allow this with explicit column list */
 		Assert(constraint->keys == NIL);
@@ -2478,8 +2497,13 @@ transformIndexConstraint(Constraint *constraint, CreateStmtContext *cxt)
 					 errmsg("index \"%s\" does not belong to table \"%s\"",
 							index_name, RelationGetRelationName(heap_rel)),
 					 parser_errposition(cxt->pstate, constraint->location)));
-
-		if (!index_form->indisvalid)
+		/*
+		 * For Babelfish databases, allow the restore of index which is
+		 * marked as not valid for partitioned table.
+		 */
+		if (!index_form->indisvalid &&
+			!(bbf_dump_restore &&
+				RelationGetForm(heap_rel)->relkind == RELKIND_PARTITIONED_TABLE))
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 					 errmsg("index \"%s\" is not valid", index_name),
@@ -2577,10 +2601,11 @@ transformIndexConstraint(Constraint *constraint, CreateStmtContext *cxt)
 
 				defopclass = GetDefaultOpClass(attform->atttypid,
 											   index_rel->rd_rel->relam);
-				if (indclass->values[i] != defopclass ||
+				if ((indclass->values[i] != defopclass ||
 					attform->attcollation != index_rel->rd_indcollation[i] ||
 					attoptions != (Datum) 0 ||
-					index_rel->rd_indoption[i] != 0)
+					index_rel->rd_indoption[i] != 0) &&
+					!bbf_dump_restore) /* The dump/reload problem has been fixed for babelfish database */
 					ereport(ERROR,
 							(errcode(ERRCODE_WRONG_OBJECT_TYPE),
 							 errmsg("index \"%s\" column number %d does not have default sorting behavior", index_name, i + 1),
@@ -2638,12 +2663,20 @@ transformIndexConstraint(Constraint *constraint, CreateStmtContext *cxt)
 	{
 		foreach(lc, constraint->keys)
 		{
-			char	   *key = strVal(lfirst(lc));
+			char	   *key;
 			bool		found = false;
 			ColumnDef  *column = NULL;
 			ListCell   *columns;
 			IndexElem  *iparam;
 			Oid			typid = InvalidOid;
+
+			/* T-SQL parser might have directly prepared indexElem */
+			if (nodeTag(lfirst(lc)) == T_IndexElem) {
+				IndexElem * i = (IndexElem *) lfirst(lc);
+				key = i->name;
+			}
+			else
+				key = strVal(lfirst(lc));
 
 			/* Make sure referenced column exists. */
 			foreach(columns, cxt->columns)
@@ -2848,6 +2881,18 @@ transformIndexConstraint(Constraint *constraint, CreateStmtContext *cxt)
 			iparam->nulls_ordering = SORTBY_NULLS_DEFAULT;
 			iparam->location = -1;
 			index->indexParams = lappend(index->indexParams, iparam);
+
+			if (nodeTag(lfirst(lc)) == T_IndexElem) {
+				// Babelfish support for ordered constraints
+				// Update index parameter from ordering information only provided from T-SQL parser
+				IndexElem * i = (IndexElem *) lfirst(lc);
+				iparam->ordering = i->ordering;
+			}
+
+			if (sql_dialect == SQL_DIALECT_TSQL && pltsql_unique_constraint_nulls_ordering_hook)
+			{
+				iparam->nulls_ordering = (* pltsql_unique_constraint_nulls_ordering_hook) (constraint->contype, iparam->ordering);
+			}
 		}
 
 		if (constraint->without_overlaps)

@@ -68,6 +68,7 @@
 #include "utils/injection_point.h"
 #include "utils/inval.h"
 #include "utils/memutils.h"
+#include "utils/queryenvironment.h"
 #include "utils/relmapper.h"
 #include "utils/snapmgr.h"
 #include "utils/timeout.h"
@@ -449,7 +450,6 @@ IsAbortedTransactionBlockState(void)
 	return false;
 }
 
-
 /*
  *	GetTopTransactionId
  *
@@ -675,6 +675,13 @@ AssignTransactionId(TransactionState s)
 	/* Assert that caller didn't screw up */
 	Assert(!FullTransactionIdIsValid(s->fullTransactionId));
 	Assert(s->state == TRANS_INPROGRESS);
+
+	if (AbortCurTransaction)
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_TRANSACTION_ROLLBACK),
+				 errmsg("The current transaction cannot be committed and cannot support operations that write to the log file. Roll back the transaction.")));
+	}
 
 	/*
 	 * Workers synchronize transaction state at the beginning of each parallel
@@ -1785,13 +1792,26 @@ AtCommit_Memory(void)
 {
 	TransactionState s = CurrentTransactionState;
 
-	/*
-	 * Return to the memory context that was current before we started the
-	 * transaction.  (In principle, this could not be any of the contexts we
-	 * are about to delete.  If it somehow is, assertions in mcxt.c will
-	 * complain.)
-	 */
-	MemoryContextSwitchTo(s->priorContext);
+	if (is_bbf_tds_connection_hook && is_bbf_tds_connection_hook())
+	{
+		/*
+		 * For TDS/T-SQL connections, use top memory context instead of
+		 * priorContext. This avoids using stale priorContext pointers that may
+		 * reference deleted SPI memory contexts.
+		 */
+		MemoryContextSwitchTo(TopMemoryContext);
+	}
+	else
+	{
+		/*
+		 * Return to the memory context that was current before we started the
+		 * transaction.  (In principle, this could not be any of the contexts we
+		 * are about to delete.  If it somehow is, assertions in mcxt.c will
+		 * complain.)
+		 */
+		MemoryContextSwitchTo(s->priorContext);
+	}
+	
 
 	/*
 	 * Release all transaction-local memory.  TopTransactionContext survives
@@ -2173,13 +2193,25 @@ AtCleanup_Memory(void)
 	/* Should be at top level */
 	Assert(s->parent == NULL);
 
-	/*
-	 * Return to the memory context that was current before we started the
-	 * transaction.  (In principle, this could not be any of the contexts we
-	 * are about to delete.  If it somehow is, assertions in mcxt.c will
-	 * complain.)
-	 */
-	MemoryContextSwitchTo(s->priorContext);
+	if (is_bbf_tds_connection_hook && is_bbf_tds_connection_hook())
+	{
+		/*
+		 * For TDS/T-SQL connections, use top memory context instead of
+		 * priorContext. This avoids using stale priorContext pointers that may
+		 * reference deleted SPI memory contexts.
+		 */
+		MemoryContextSwitchTo(TopMemoryContext);
+	}
+	else
+	{
+		/*
+		 * Return to the memory context that was current before we started the
+		 * transaction.  (In principle, this could not be any of the contexts we
+		 * are about to delete.  If it somehow is, assertions in mcxt.c will
+		 * complain.)
+		 */
+		MemoryContextSwitchTo(s->priorContext);
+	}
 
 	/*
 	 * Clear the special abort context for next time.
@@ -2221,13 +2253,26 @@ AtSubCleanup_Memory(void)
 
 	Assert(s->parent != NULL);
 
-	/*
-	 * Return to the memory context that was current before we started the
-	 * subtransaction.  (In principle, this could not be any of the contexts
-	 * we are about to delete.  If it somehow is, assertions in mcxt.c will
-	 * complain.)
-	 */
-	MemoryContextSwitchTo(s->priorContext);
+	if (is_bbf_tds_connection_hook && is_bbf_tds_connection_hook())
+	{
+		/*
+		 * For TDS/T-SQL connections, use parent's transaction context instead of
+		 * priorContext. This avoids using stale priorContext pointers that may
+		 * reference deleted SPI memory contexts, which can cause assertion failures
+		 * when the memory is reused and creates circular parent-child relationships.
+		 */
+		MemoryContextSwitchTo(s->parent->curTransactionContext);
+	}
+	else
+	{
+		/*
+		* Return to the memory context that was current before we started the
+		* subtransaction.  (In principle, this could not be any of the contexts
+		* we are about to delete.  If it somehow is, assertions in mcxt.c will
+		* complain.)
+		*/
+		MemoryContextSwitchTo(s->priorContext);
+	}
 
 	/* Update CurTransactionContext (might not be same as priorContext) */
 	CurTransactionContext = s->parent->curTransactionContext;
@@ -2487,6 +2532,8 @@ CommitTransaction(void)
 	 * the transaction-abort path.
 	 */
 
+	ENRDrainRetiredScopes();
+
 	CallXactCallbacks(is_parallel_worker ? XACT_EVENT_PARALLEL_PRE_COMMIT
 					  : XACT_EVENT_PRE_COMMIT);
 
@@ -2661,6 +2708,7 @@ CommitTransaction(void)
 	 * attempt to access affected files.
 	 */
 	smgrDoPendingDeletes(true);
+	ENRFinishTransaction(true, InvalidSubTransactionId);
 
 	/*
 	 * Send out notification signals to other backends (and do other
@@ -3104,6 +3152,8 @@ AbortTransaction(void)
 		elog(WARNING, "AbortTransaction while in %s state",
 			 TransStateAsString(s->state));
 	Assert(s->parent == NULL);
+
+	ENRFinishTransaction(false, InvalidSubTransactionId);
 
 	/*
 	 * set the current transaction state information appropriately during the
@@ -5548,6 +5598,8 @@ AbortSubTransaction(void)
 		elog(WARNING, "AbortSubTransaction while in %s state",
 			 TransStateAsString(s->state));
 
+	ENRFinishTransaction(false, s->subTransactionId);
+
 	s->state = TRANS_ABORT;
 
 	/*
@@ -6838,6 +6890,111 @@ xact_redo(XLogReaderState *record)
 	}
 	else
 		elog(PANIC, "xact_redo: unknown op code %u", info);
+}
+
+uint32	NestedTranCount = 0;
+bool	AbortCurTransaction = false;
+
+/*
+ *	IsTopTransactionName
+ *	Transaction name is stored in savepoint field.
+ *	Returns true either if given name is NULL or
+ *	it only matches with root transaction name
+ *
+ */
+bool
+IsTopTransactionName(const char *name)
+{
+	TransactionState target;
+	TransactionState s = CurrentTransactionState;
+
+	if (name == NULL)
+		return true;
+
+	for (target = s; target; target = target->parent)
+	{
+		if (target->name && strcmp(target->name, name) == 0)
+			break;
+	}
+
+	if (target && target->nestingLevel == 1)
+		return true;
+
+	return false;
+}
+
+/*
+ *	SetTopTransactionName
+ *	For top transaction, set transaction name.
+ *
+ */
+void
+SetTopTransactionName(const char *name)
+{
+	TransactionState s = CurrentTransactionState;
+	Assert(name != NULL);
+	s->name = MemoryContextStrdup(TopTransactionContext, name);
+}
+
+void
+ResetTopTransactionName(void)
+{
+	CurrentTransactionState->name = NULL;
+}
+
+/*
+ * IsTrasactionBlockActive
+ * If a transaction block is already in progress
+ *
+ */
+bool
+IsTransactionBlockActive(void)
+{
+	TransactionState s = CurrentTransactionState;
+	return (s->blockState == TBLOCK_INPROGRESS ||
+			s->blockState == TBLOCK_PARALLEL_INPROGRESS ||
+			s->blockState == TBLOCK_SUBINPROGRESS);
+}
+
+/*
+ * RollbackAndReleaseSavepoint
+ * After rollback to savepoint, postgres
+ * keeps the savepoint in restart state
+ * to recreate it during commit command.
+ * TSQL will cleanup the savepoint instead
+ * to match rollback + release behavior
+ *
+ */
+void
+RollbackAndReleaseSavepoint(const char *name)
+{
+	TransactionState target;
+	TransactionState s = CurrentTransactionState;
+
+	if (name == NULL)
+		elog(FATAL, "RollbackAndReleaseSavepoint: NULL savepoint name");
+
+	for (target = s; target; target = target->parent)
+	{
+		if (target->name && strcmp(target->name, name) == 0)
+			break;
+		if (target->blockState != TBLOCK_SUBABORT_PENDING &&
+			target->blockState != TBLOCK_SUBABORT_END)
+			elog(FATAL, "RollbackAndReleaseSavepoint: unexpected state %s",
+				 BlockStateAsString(target->blockState));
+	}
+
+	if (!target)
+		elog(FATAL, "RollbackAndReleaseSavepoint: savepoint %s not found",
+			 name);
+
+	if (target->blockState == TBLOCK_SUBRESTART)
+		target->blockState = TBLOCK_SUBABORT_PENDING;
+	else if (target->blockState == TBLOCK_SUBABORT_RESTART)
+		target->blockState = TBLOCK_SUBABORT_END;
+	else
+		elog(FATAL, "RollbackAndReleaseSavepoint: unexpected state %s",
+			 BlockStateAsString(target->blockState));
 }
 
 /*

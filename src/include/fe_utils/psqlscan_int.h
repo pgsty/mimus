@@ -97,6 +97,7 @@ typedef struct PsqlScanStateData
 	bool		std_strings;	/* are string literals standard? */
 	const char *curline;		/* actual flex input string for cur buf */
 	const char *refline;		/* original data for cur buffer */
+	bool        tsql;           /* enable TSQL features? */
 
 	/* status for psql_scan_get_location() */
 	int			cur_line_no;	/* current line#, or 0 if no yylex done */

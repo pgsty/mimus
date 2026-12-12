@@ -20,6 +20,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "parser/parser.h" /* needed for sql_dialect */
 #include "parser/parse_coerce.h"
 #include "parser/parse_expr.h"
 #include "parser/parse_relation.h"
@@ -29,6 +30,11 @@
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
+
+pre_transform_target_entry_hook_type pre_transform_target_entry_hook = NULL;
+post_transform_target_entry_hook_type post_transform_target_entry_hook = NULL;
+resolve_target_list_unknowns_hook_type resolve_target_list_unknowns_hook = NULL;
+handle_type_and_collation_hook_type handle_type_and_collation_hook = NULL;
 
 static void markTargetListOrigin(ParseState *pstate, TargetEntry *tle,
 								 Var *var, int levelsup);
@@ -123,6 +129,7 @@ transformTargetList(ParseState *pstate, List *targetlist,
 	List	   *p_target = NIL;
 	bool		expand_star;
 	ListCell   *o_target;
+	TargetEntry *te;
 
 	/* Shouldn't have any leftover multiassign items at start */
 	Assert(pstate->p_multiassign_exprs == NIL);
@@ -172,17 +179,24 @@ transformTargetList(ParseState *pstate, List *targetlist,
 			}
 		}
 
+		if (pre_transform_target_entry_hook)
+			(*pre_transform_target_entry_hook)(res, pstate, exprKind);
+
 		/*
 		 * Not "something.*", or we want to treat that as a plain whole-row
 		 * variable, so transform as a single expression
 		 */
-		p_target = lappend(p_target,
-						   transformTargetEntry(pstate,
-												res->val,
-												NULL,
-												exprKind,
-												res->name,
-												false));
+		te = transformTargetEntry(pstate,
+								  res->val,
+								  NULL,
+								  exprKind,
+								  res->name,
+								  false);
+
+		if (post_transform_target_entry_hook)
+			(*post_transform_target_entry_hook) (te, res, pstate, exprKind);
+
+		p_target = lappend(p_target, te);
 	}
 
 	/*
@@ -200,7 +214,6 @@ transformTargetList(ParseState *pstate, List *targetlist,
 
 	return p_target;
 }
-
 
 /*
  * transformExpressionList()
@@ -287,6 +300,9 @@ void
 resolveTargetListUnknowns(ParseState *pstate, List *targetlist)
 {
 	ListCell   *l;
+
+	if (resolve_target_list_unknowns_hook)
+		(*resolve_target_list_unknowns_hook)(pstate, targetlist);
 
 	foreach(l, targetlist)
 	{
@@ -595,6 +611,9 @@ transformAssignedExpr(ParseState *pstate,
 							format_type_be(type_id)),
 					 errhint("You will need to rewrite or cast the expression."),
 					 parser_errposition(pstate, exprLocation(orig_expr))));
+
+		if (handle_type_and_collation_hook)
+			handle_type_and_collation_hook((Node *)expr, attrtype, attrcollation);
 	}
 
 	pstate->p_expr_kind = sv_expr_kind;
@@ -1039,8 +1058,15 @@ checkInsertTargets(ParseState *pstate, List *cols, List **attrnos)
 			if (attr->attisdropped)
 				continue;
 
+			if (sql_dialect == SQL_DIALECT_TSQL)
+			{
+				if (attr->attgenerated || attr->attidentity == ATTRIBUTE_IDENTITY_ALWAYS)
+					continue;
+			}
+
 			col = makeNode(ResTarget);
 			col->name = pstrdup(NameStr(attr->attname));
+			col->name_location = -1;
 			col->indirection = NIL;
 			col->val = NULL;
 			col->location = -1;
@@ -1124,6 +1150,7 @@ static List *
 ExpandColumnRefStar(ParseState *pstate, ColumnRef *cref,
 					bool make_target_entry)
 {
+	List	   *output;
 	List	   *fields = cref->fields;
 	int			numnames = list_length(fields);
 
@@ -1138,6 +1165,17 @@ ExpandColumnRefStar(ParseState *pstate, ColumnRef *cref,
 		 * need not handle the make_target_entry==false case here.
 		 */
 		Assert(make_target_entry);
+
+		/*
+		 * In TSQL mode, we want to preserve original case in SELECT * statements
+		 */
+		if (sql_dialect == SQL_DIALECT_TSQL && pstate->p_post_expand_star_hook)
+		{
+			output = ExpandAllTables(pstate, cref->location);
+			pstate->p_post_expand_star_hook(pstate, cref, output);
+			return output;
+		}
+
 		return ExpandAllTables(pstate, cref->location);
 	}
 	else
@@ -1274,6 +1312,16 @@ ExpandColumnRefStar(ParseState *pstate, ColumnRef *cref,
 			}
 		}
 
+		/*
+		 * In TSQL mode, we want to preserve original case in SELECT relation.* statements
+		 */
+		if (make_target_entry && sql_dialect == SQL_DIALECT_TSQL && pstate->p_post_expand_star_hook)
+		{
+			output = ExpandSingleTable(pstate, nsitem, levels_up, cref->location,
+										make_target_entry);
+			pstate->p_post_expand_star_hook(pstate, cref, output);
+			return output;
+		}
 		/*
 		 * OK, expand the nsitem into fields.
 		 */

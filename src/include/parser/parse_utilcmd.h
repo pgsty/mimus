@@ -26,6 +26,17 @@ typedef struct AttrMap AttrMap; /* avoid including attmap.h here */
 #define INDEX_CONSTRAINT_TRANSFORM_HOOK 1
 typedef void (*index_constraint_transform_hook_type) (Constraint *constraint);
 extern PGDLLIMPORT index_constraint_transform_hook_type index_constraint_transform_hook;
+/* IDENTITY datatype hook */
+typedef void (*pltsql_identity_datatype_hook_type) (ParseState *pstate,
+													ColumnDef *column);
+typedef SortByNulls (*pltsql_unique_constraint_nulls_ordering_hook_type) (ConstrType constraint_type,
+																		  SortByDir ordering);
+extern PGDLLIMPORT pltsql_identity_datatype_hook_type pltsql_identity_datatype_hook;
+extern PGDLLIMPORT pltsql_unique_constraint_nulls_ordering_hook_type pltsql_unique_constraint_nulls_ordering_hook;
+typedef void (*post_transform_column_definition_hook_type) (ParseState *pstate, RangeVar* relation, ColumnDef *column, List **alist);
+typedef void (*post_transform_table_definition_hook_type) (ParseState *pstate, RangeVar* relation, char *relname, List **alist);
+extern PGDLLEXPORT post_transform_column_definition_hook_type post_transform_column_definition_hook;
+extern PGDLLEXPORT post_transform_table_definition_hook_type post_transform_table_definition_hook;
 
 extern List *transformCreateStmt(CreateStmt *stmt, const char *queryString);
 extern AlterTableStmt *transformAlterTableStmt(Oid relid, AlterTableStmt *stmt,

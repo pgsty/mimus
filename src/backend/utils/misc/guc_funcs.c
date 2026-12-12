@@ -387,6 +387,9 @@ set_config_by_name(PG_FUNCTION_ARGS)
 	else
 		is_local = PG_GETARG_BOOL(2);
 
+	if (validate_set_config_function_hook)
+		validate_set_config_function_hook(name, value);
+
 	/* Note SET DEFAULT (argstring == NULL) is equivalent to RESET */
 	(void) set_config_option(name,
 							 value,

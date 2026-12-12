@@ -44,6 +44,7 @@ typedef enum CAC_state
 typedef struct BackendStartupData
 {
 	CAC_state	canAcceptConnections;
+	BbfProtocolConfig *protocol_config; /* this will be used during backend initialization */
 
 	/*
 	 * Time at which the connection client socket is created. Only used for
@@ -117,6 +118,9 @@ typedef struct ConnectionTiming
 	TimestampTz auth_end;
 } ConnectionTiming;
 
-pg_noreturn extern void BackendMain(const void *startup_data, size_t startup_data_len);
+extern void BackendMain(const void *startup_data, size_t startup_data_len);
+
+extern int	ProcessStartupPacket(Port *port);
+extern int	ProcessSSLStartup(Port *port);
 
 #endif							/* BACKEND_STARTUP_H */

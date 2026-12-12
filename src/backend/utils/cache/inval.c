@@ -132,6 +132,7 @@
 #include "utils/relmapper.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/queryenvironment.h"
 
 
 /*
@@ -236,6 +237,19 @@ typedef struct InvalidationInfo
 	bool		RelcacheInitFileInval;
 } InvalidationInfo;
 
+/*
+ * ENR catalog tuples exist only in this backend.  Keep their catcache
+ * invalidations out of the arrays used for WAL, two-phase state and SI.
+ * New entries precede older ones; order within the catcache group is immaterial.
+ */
+typedef struct ENRCatcacheMessage
+{
+	struct ENRCatcacheMessage *next;
+	SharedInvalidationMessage msg;
+} ENRCatcacheMessage;
+
+static ENRCatcacheMessage *enrCatcacheHead;
+
 /* subclass adding fields specific to transactional invalidation */
 typedef struct TransInvalidationInfo
 {
@@ -245,11 +259,14 @@ typedef struct TransInvalidationInfo
 	/* Events emitted by previous commands of this (sub)transaction */
 	InvalidationMsgsGroup PriorCmdInvalidMsgs;
 
+	/* Subtransaction nesting depth */
+	int			my_level;
+
 	/* Back link to parent transaction's info */
 	struct TransInvalidationInfo *parent;
 
-	/* Subtransaction nesting depth */
-	int			my_level;
+	/* Head at last command end; parent's value marks start of this level. */
+	ENRCatcacheMessage *priorENR;
 } TransInvalidationInfo;
 
 static TransInvalidationInfo *transInvalInfo = NULL;
@@ -488,6 +505,7 @@ AddRelcacheInvalidationMessage(InvalidationMsgsGroup *group,
 	msg.rc.id = SHAREDINVALRELCACHE_ID;
 	msg.rc.dbId = dbId;
 	msg.rc.relId = relId;
+	msg.rc.local_only = (find_object_in_enr_hook && (*find_object_in_enr_hook)(RelationRelationId, relId, NULL));
 	/* check AddCatcacheInvalidationMessage() for an explanation */
 	VALGRIND_MAKE_MEM_DEFINED(&msg, sizeof(msg));
 
@@ -613,6 +631,35 @@ RegisterCatcacheInvalidation(int cacheId,
 }
 
 /*
+ * Queue an ENR invalidation at its source.  An ordinary catalog tuple can
+ * produce exactly the same catcache message and still needs to be broadcast.
+ */
+static void
+RegisterENRCatcacheInvalidation(int cacheId,
+							   uint32 hashValue,
+							   Oid dbId,
+							   void *context)
+{
+	ENRCatcacheMessage *entry;
+
+	Assert(context == transInvalInfo && context != NULL);
+	Assert(cacheId >= 0 && cacheId < CHAR_MAX);
+	entry = MemoryContextAlloc(TopTransactionContext, sizeof(*entry));
+	entry->msg.cc.id = (int8) cacheId;
+	entry->msg.cc.dbId = dbId;
+	entry->msg.cc.hashValue = hashValue;
+	entry->next = enrCatcacheHead;
+	enrCatcacheHead = entry;
+}
+
+static void
+ProcessENRCatcacheMessages(ENRCatcacheMessage *first, ENRCatcacheMessage *stop)
+{
+	for (; first != stop; first = first->next)
+		LocalExecuteInvalidationMessage(&first->msg);
+}
+
+/*
  * RegisterCatalogInvalidation
  *
  * Register an invalidation event for all catcache entries from a catalog.
@@ -713,7 +760,8 @@ PrepareInvalidationState(void)
 		 * counter.  This is a convenient place to check for that, as well as
 		 * being important to keep management of the message arrays simple.
 		 */
-		if (NumMessagesInGroup(&transInvalInfo->ii.CurrentCmdInvalidMsgs) != 0)
+		if (NumMessagesInGroup(&transInvalInfo->ii.CurrentCmdInvalidMsgs) != 0 ||
+			enrCatcacheHead != transInvalInfo->priorENR)
 			elog(ERROR, "cannot start a subtransaction when there are unprocessed inval messages");
 
 		/*
@@ -721,6 +769,7 @@ PrepareInvalidationState(void)
 		 * which is fine for the first (sub)transaction, but otherwise we need
 		 * to update them to follow whatever is already in the arrays.
 		 */
+		myInfo->priorENR = transInvalInfo->priorENR;
 		SetGroupToFollow(&myInfo->PriorCmdInvalidMsgs,
 						 &transInvalInfo->ii.CurrentCmdInvalidMsgs);
 		SetGroupToFollow(&myInfo->ii.CurrentCmdInvalidMsgs,
@@ -1206,6 +1255,15 @@ AtEOXact_Inval(bool isCommit)
 
 	INJECTION_POINT("transaction-end-process-inval", NULL);
 
+	/* On commit the final command's ENR messages have no SI round trip. */
+	if (enrCatcacheHead != NULL)
+	{
+		if (isCommit)
+			ProcessENRCatcacheMessages(enrCatcacheHead, transInvalInfo->priorENR);
+		else
+			ProcessENRCatcacheMessages(transInvalInfo->priorENR, NULL);
+	}
+
 	if (isCommit)
 	{
 		/*
@@ -1233,6 +1291,7 @@ AtEOXact_Inval(bool isCommit)
 
 	/* Need not free anything explicitly */
 	transInvalInfo = NULL;
+	enrCatcacheHead = NULL;
 }
 
 /*
@@ -1357,6 +1416,7 @@ AtEOSubXact_Inval(bool isCommit)
 		 * CurrentCmdInvalidMsgs isn't empty; but we already checked that in
 		 * PrepareInvalidationState.)
 		 */
+		myInfo->parent->priorENR = myInfo->priorENR;
 		AppendInvalidationMessages(&myInfo->parent->PriorCmdInvalidMsgs,
 								   &myInfo->PriorCmdInvalidMsgs);
 
@@ -1376,6 +1436,20 @@ AtEOSubXact_Inval(bool isCommit)
 	}
 	else
 	{
+		if (enrCatcacheHead != NULL)
+		{
+			ENRCatcacheMessage *stop = myInfo->parent ? myInfo->parent->priorENR : NULL;
+
+			/* Undo prior commands, then discard all entries owned by this level. */
+			ProcessENRCatcacheMessages(myInfo->priorENR, stop);
+			while (enrCatcacheHead != stop)
+			{
+				ENRCatcacheMessage *entry = enrCatcacheHead;
+
+				enrCatcacheHead = entry->next;
+				pfree(entry);
+			}
+		}
 		ProcessInvalidationMessages(&myInfo->PriorCmdInvalidMsgs,
 									LocalExecuteInvalidationMessage);
 
@@ -1413,6 +1487,13 @@ CommandEndInvalidationMessages(void)
 	if (transInvalInfo == NULL)
 		return;
 
+	if (enrCatcacheHead != transInvalInfo->priorENR)
+	{
+		ENRCatcacheMessage *head = enrCatcacheHead;
+
+		ProcessENRCatcacheMessages(head, transInvalInfo->priorENR);
+		transInvalInfo->priorENR = head;
+	}
 	ProcessInvalidationMessages(&transInvalInfo->ii.CurrentCmdInvalidMsgs,
 								LocalExecuteInvalidationMessage);
 
@@ -1592,6 +1673,142 @@ CacheInvalidateHeapTupleInplace(Relation relation,
 {
 	CacheInvalidateHeapTupleCommon(relation, key_equivalent_tuple, NULL,
 								   PrepareInplaceInvalidationState);
+}
+
+/*
+ * This is nearly identical to CacheInvalidateHeapTupleCommon but specifically called from
+ * ENR codepaths. This helps us avoid a larger refactor.
+ * 
+ * We call our new callback RegisterENRCatcacheInvalidation instead.
+ */
+static void
+CacheInvalidateENRHeapTupleCommon(Relation relation,
+						 HeapTuple tuple,
+						 HeapTuple newtuple,
+						 InvalidationInfo *(*prepare_callback) (void))
+{
+	InvalidationInfo *info;
+	Oid			tupleRelId;
+	Oid			databaseId;
+	Oid			relationId;
+
+	/* Do nothing during bootstrap */
+	if (IsBootstrapProcessingMode())
+		return;
+
+	/*
+	 * We only need to worry about invalidation for tuples that are in system
+	 * catalogs; user-relation tuples are never in catcaches and can't affect
+	 * the relcache either.
+	 */
+	if (!IsCatalogRelation(relation))
+		return;
+
+	/*
+	 * IsCatalogRelation() will return true for TOAST tables of system
+	 * catalogs, but we don't care about those, either.
+	 */
+	if (IsToastRelation(relation))
+		return;
+
+	/* Allocate any required resources. */
+	info = prepare_callback();
+
+	/*
+	 * First let the catcache do its thing
+	 */
+	tupleRelId = RelationGetRelid(relation);
+	if (RelationInvalidatesSnapshotsOnly(tupleRelId))
+	{
+		databaseId = IsSharedRelation(tupleRelId) ? InvalidOid : MyDatabaseId;
+		RegisterSnapshotInvalidation(info, databaseId, tupleRelId);
+	}
+	else
+		PrepareToInvalidateCacheTuple(relation, tuple, newtuple,
+									  RegisterENRCatcacheInvalidation,
+									  (void *) info);
+
+	/*
+	 * Now, is this tuple one of the primary definers of a relcache entry? See
+	 * comments in file header for deeper explanation.
+	 *
+	 * Note we ignore newtuple here; we assume an update cannot move a tuple
+	 * from being part of one relcache entry to being part of another.
+	 */
+	if (tupleRelId == RelationRelationId)
+	{
+		Form_pg_class classtup = (Form_pg_class) GETSTRUCT(tuple);
+
+		relationId = classtup->oid;
+		if (classtup->relisshared)
+			databaseId = InvalidOid;
+		else
+			databaseId = MyDatabaseId;
+	}
+	else if (tupleRelId == AttributeRelationId)
+	{
+		Form_pg_attribute atttup = (Form_pg_attribute) GETSTRUCT(tuple);
+
+		relationId = atttup->attrelid;
+
+		/*
+		 * KLUGE ALERT: we always send the relcache event with MyDatabaseId,
+		 * even if the rel in question is shared (which we can't easily tell).
+		 * This essentially means that only backends in this same database
+		 * will react to the relcache flush request.  This is in fact
+		 * appropriate, since only those backends could see our pg_attribute
+		 * change anyway.  It looks a bit ugly though.  (In practice, shared
+		 * relations can't have schema changes after bootstrap, so we should
+		 * never come here for a shared rel anyway.)
+		 */
+		databaseId = MyDatabaseId;
+	}
+	else if (tupleRelId == IndexRelationId)
+	{
+		Form_pg_index indextup = (Form_pg_index) GETSTRUCT(tuple);
+
+		/*
+		 * When a pg_index row is updated, we should send out a relcache inval
+		 * for the index relation.  As above, we don't know the shared status
+		 * of the index, but in practice it doesn't matter since indexes of
+		 * shared catalogs can't have such updates.
+		 */
+		relationId = indextup->indexrelid;
+		databaseId = MyDatabaseId;
+	}
+	else if (tupleRelId == ConstraintRelationId)
+	{
+		Form_pg_constraint constrtup = (Form_pg_constraint) GETSTRUCT(tuple);
+
+		/*
+		 * Foreign keys are part of relcache entries, too, so send out an
+		 * inval for the table that the FK applies to.
+		 */
+		if (constrtup->contype == CONSTRAINT_FOREIGN &&
+			OidIsValid(constrtup->conrelid))
+		{
+			relationId = constrtup->conrelid;
+			databaseId = MyDatabaseId;
+		}
+		else
+			return;
+	}
+	else
+		return;
+
+	/*
+	 * Yes.  We need to register a relcache invalidation event.
+	 */
+	RegisterRelcacheInvalidation(info, databaseId, relationId);
+}
+
+void
+CacheInvalidateENRHeapTuple(Relation relation,
+								HeapTuple tuple,
+								HeapTuple newtuple)
+{
+	CacheInvalidateENRHeapTupleCommon(relation, tuple, newtuple,
+								   PrepareInvalidationState);
 }
 
 /*

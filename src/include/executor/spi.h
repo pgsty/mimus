@@ -108,6 +108,7 @@ extern PGDLLIMPORT int SPI_result;
 extern int	SPI_connect(void);
 extern int	SPI_connect_ext(int options);
 extern int	SPI_finish(void);
+extern int	SPI_finish_safe(void);
 extern int	SPI_execute(const char *src, bool read_only, long tcount);
 extern int	SPI_execute_extended(const char *src,
 								 const SPIExecuteOptions *options);
@@ -188,6 +189,8 @@ extern void SPI_cursor_fetch(Portal portal, bool forward, long count);
 extern void SPI_cursor_move(Portal portal, bool forward, long count);
 extern void SPI_scroll_cursor_fetch(Portal, FetchDirection direction, long count);
 extern void SPI_scroll_cursor_move(Portal, FetchDirection direction, long count);
+extern PGDLLEXPORT void SPI_scroll_cursor_fetch_dest(Portal portal, FetchDirection direction,
+										 long count, DestReceiver *receiver);
 extern void SPI_cursor_close(Portal portal);
 
 extern int	SPI_register_relation(EphemeralNamedRelation enr);
@@ -204,4 +207,9 @@ extern void AtEOXact_SPI(bool isCommit);
 extern void AtEOSubXact_SPI(bool isCommit, SubTransactionId mySubid);
 extern bool SPI_inside_nonatomic_context(void);
 
+extern PGDLLEXPORT void SPI_setCurrentInternalTxnMode(bool mode);
+extern int  SPI_get_depth(void);
+
+typedef bool (*validateCachedPlanSearchPath_hook_type) (SPIPlanPtr plan);
+extern PGDLLIMPORT validateCachedPlanSearchPath_hook_type validateCachedPlanSearchPath_hook;
 #endif							/* SPI_H */

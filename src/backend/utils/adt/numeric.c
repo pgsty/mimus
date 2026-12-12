@@ -35,6 +35,7 @@
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/supportnodes.h"
+#include "parser/parser.h"      /* only needed for GUC variable sql_dialect */
 #include "optimizer/optimizer.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -103,6 +104,7 @@ typedef signed char NumericDigit;
 typedef int16 NumericDigit;
 #endif
 
+#define BABEL_MAX_PRECISION 38
 #define NBASE_SQR	(NBASE * NBASE)
 
 /*
@@ -608,7 +610,7 @@ static void accum_sum_final(NumericSumAccum *accum, NumericVar *result);
 static void accum_sum_copy(NumericSumAccum *dst, NumericSumAccum *src);
 static void accum_sum_combine(NumericSumAccum *accum, NumericSumAccum *accum2);
 
-
+detect_numeric_overflow_hook_type detect_numeric_overflow_hook = NULL;
 /* ----------------------------------------------------------------------
  *
  * Input-, output- and rounding-functions
@@ -2930,6 +2932,12 @@ numeric_add_safe(Numeric num1, Numeric num2, Node *escontext)
 	init_var(&result);
 	add_var(&arg1, &arg2, &result);
 
+	if (detect_numeric_overflow_hook && result.digits && result.ndigits > 0 &&
+	    (*detect_numeric_overflow_hook)(result.weight, result.dscale, result.digits[0], DEC_DIGITS))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				errmsg("Arithmetic overflow error for data type numeric.")));
+
 	res = make_result_safe(&result, escontext);
 
 	free_var(&result);
@@ -4659,7 +4667,10 @@ float4_numeric(PG_FUNCTION_ARGS)
 			PG_RETURN_NUMERIC(make_result(&const_pinf));
 	}
 
-	snprintf(buf, sizeof(buf), "%.*g", FLT_DIG, val);
+	if (sql_dialect == SQL_DIALECT_TSQL)
+		snprintf(buf, sizeof(buf), "%.*g", BABEL_MAX_PRECISION, val);
+	else
+		snprintf(buf, sizeof(buf), "%.*g", FLT_DIG, val);
 
 	init_var(&result);
 
@@ -5956,6 +5967,72 @@ numeric_poly_sum(PG_FUNCTION_ARGS)
 	PG_RETURN_NUMERIC(res);
 }
 
+/*
+ *	Final function for BIGINT datatype for TSQL Aggregates (SUM,AVG).
+ *  The tsql aggregate return non-default return types when compared with 
+ *  Default aggregate for integer datatypes , this function takes the accumlated
+ *  State and tranform the result into return type expected by tsql.
+ */
+Datum
+bigint_poly_aggr_final(FunctionCallInfo fcinfo, tsqlAggType aggType)
+{
+
+	Int128AggState		*state;
+	#ifdef HAVE_INT128
+		int128		result;
+	#else
+		Datum temp;
+		bool is_overflow;
+		int64 result;
+		NumericVar nvar;
+	#endif
+
+	state = PG_ARGISNULL(0) ? NULL : (Int128AggState *) PG_GETARG_POINTER(0);
+	/* If there were no non-null inputs, return NULL */
+	if (state == NULL || state->N == 0)
+		PG_RETURN_NULL();
+
+	#ifdef HAVE_INT128
+		result = state->sumX;
+
+		if (unlikely(result < PG_INT64_MIN) || unlikely(result > PG_INT64_MAX))
+		{
+			ereport(ERROR,
+					(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						errmsg("Arithmetic overflow error converting expression to data type bigint.")));
+		}
+		else {
+			if (aggType == TSQL_SUM)
+				PG_RETURN_INT64((int64) result);
+			/* If the aggregate type is TSQL_AVG */
+			else
+			{
+				result /= state->N;
+				PG_RETURN_INT64((int64) result);
+			}
+		}
+	#else
+		if (tsqlAggType == TSQL_SUM)
+			temp = numeric_sum(fcinfo);
+		/* If the aggregate type is TSQL_AVG */
+		else
+			temp = numeric_avg(fcinfo);
+				
+		init_var(&nvar);
+		set_var_from_num(DatumGetNumeric(temp), &nvar);
+		is_overflow = !(numericvar_to_int64(&nvar, &result));
+		free_var(&nvar);
+
+		if (is_overflow)
+			ereport(ERROR,
+					(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+					errmsg("Arithmetic overflow error converting expression to data type bigint.")));
+		else
+			PG_RETURN_INT64(result);
+
+	#endif
+}
+
 Datum
 numeric_poly_avg(PG_FUNCTION_ARGS)
 {
@@ -6011,6 +6088,13 @@ numeric_avg(PG_FUNCTION_ARGS)
 
 	init_var(&sumX_var);
 	accum_sum_final(&state->sumX, &sumX_var);
+
+	if (detect_numeric_overflow_hook && sumX_var.digits &&
+	    (*detect_numeric_overflow_hook)(sumX_var.weight, sumX_var.dscale, sumX_var.digits[0], DEC_DIGITS))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				errmsg("Arithmetic overflow error for data type numeric.")));
+
 	sumX_datum = NumericGetDatum(make_result(&sumX_var));
 	free_var(&sumX_var);
 
@@ -6043,6 +6127,13 @@ numeric_sum(PG_FUNCTION_ARGS)
 
 	init_var(&sumX_var);
 	accum_sum_final(&state->sumX, &sumX_var);
+
+	if (detect_numeric_overflow_hook && sumX_var.digits &&
+	    (*detect_numeric_overflow_hook)(sumX_var.weight, sumX_var.dscale, sumX_var.digits[0], DEC_DIGITS))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				errmsg("Arithmetic overflow error for data type numeric.")));
+
 	result = make_result(&sumX_var);
 	free_var(&sumX_var);
 
@@ -7701,6 +7792,13 @@ apply_typmod(NumericVar *var, int32 typmod, Node *escontext)
 	precision = numeric_typmod_precision(typmod);
 	scale = numeric_typmod_scale(typmod);
 	maxdigits = precision - scale;
+
+	/* TSQL client can't handle oversized precision */
+	if (sql_dialect == SQL_DIALECT_TSQL &&
+			precision > TSQLMaxNumPrecision)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("The size (%d) given to the type 'numeric' exceeds the maximum allowed (38)", precision)));
 
 	/* Round to target scale (and set var->dscale) */
 	round_var(var, scale);

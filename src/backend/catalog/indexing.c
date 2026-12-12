@@ -21,7 +21,11 @@
 #include "access/xact.h"
 #include "catalog/index.h"
 #include "catalog/indexing.h"
+#include "catalog/pg_subscription.h"
+#include "catalog/pg_subscription_rel.h"
 #include "executor/executor.h"
+#include "parser/parser.h"      /* only needed for GUC variables */
+#include "utils/queryenvironment.h"
 #include "utils/rel.h"
 
 
@@ -236,6 +240,10 @@ CatalogTupleInsert(Relation heapRel, HeapTuple tup)
 
 	CatalogTupleCheckConstraints(heapRel, tup);
 
+	/* ENR carries catalog tuples themselves. Do not insert, and skip index.*/
+	if (ENRAddTuple(heapRel, tup))
+		return;
+
 	indstate = CatalogOpenIndexes(heapRel);
 
 	simple_heap_insert(heapRel, tup);
@@ -258,6 +266,10 @@ CatalogTupleInsertWithInfo(Relation heapRel, HeapTuple tup,
 {
 	CatalogTupleCheckConstraints(heapRel, tup);
 
+	/* ENR carries catalog tuples themselves. Do not insert, and skip index.*/
+	if (ENRAddTuple(heapRel, tup))
+		return;
+
 	simple_heap_insert(heapRel, tup);
 
 	CatalogIndexInsert(indstate, tup, TU_All);
@@ -273,6 +285,30 @@ void
 CatalogTuplesMultiInsertWithInfo(Relation heapRel, TupleTableSlot **slot,
 								 int ntuples, CatalogIndexState indstate)
 {
+	if (sql_dialect == SQL_DIALECT_TSQL)
+	{
+		/*
+		 * TODO
+		 * Move out all TSQL-related ENR tuple operations
+		 * in indexing.c and queryenvironment.c to the extension package
+		 * and introduce proper hooks.
+		 */
+		for (int i = 0; i < ntuples; i++)
+		{
+			bool		should_free;
+			HeapTuple	tuple;
+
+			tuple = ExecFetchSlotHeapTuple(slot[i], true, &should_free);
+			tuple->t_tableOid = slot[i]->tts_tableOid;
+
+			CatalogTupleInsertWithInfo(heapRel, tuple, indstate);
+
+			if (should_free)
+				heap_freetuple(tuple);
+		}
+		return;
+	}
+
 	/* Nothing to do */
 	if (ntuples <= 0)
 		return;
@@ -317,6 +353,10 @@ CatalogTupleUpdate(Relation heapRel, const ItemPointerData *otid, HeapTuple tup)
 
 	CatalogTupleCheckConstraints(heapRel, tup);
 
+	/* ENR carries catalog tuples themselves. Do not update, and skip index.*/
+	if (ENRUpdateTuple(heapRel, tup))
+		return;
+
 	indstate = CatalogOpenIndexes(heapRel);
 
 	simple_heap_update(heapRel, otid, tup, &updateIndexes);
@@ -340,6 +380,10 @@ CatalogTupleUpdateWithInfo(Relation heapRel, const ItemPointerData *otid, HeapTu
 	TU_UpdateIndexes updateIndexes = TU_All;
 
 	CatalogTupleCheckConstraints(heapRel, tup);
+
+	/* ENR carries catalog tuples themselves. Do not update.*/
+	if (ENRUpdateTuple(heapRel, tup))
+		return;
 
 	simple_heap_update(heapRel, otid, tup, &updateIndexes);
 

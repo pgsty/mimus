@@ -65,6 +65,10 @@ extern void CacheInvalidateHeapTuple(Relation relation,
 extern void CacheInvalidateHeapTupleInplace(Relation relation,
 											HeapTuple key_equivalent_tuple);
 
+extern void CacheInvalidateENRHeapTuple(Relation relation,
+									 HeapTuple tuple,
+									 HeapTuple newtuple);
+
 extern void CacheInvalidateCatalog(Oid catalogId);
 
 extern void CacheInvalidateRelcache(Relation relation);

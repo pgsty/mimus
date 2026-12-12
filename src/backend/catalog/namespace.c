@@ -46,6 +46,7 @@
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#include "parser/parser.h"
 #include "storage/ipc.h"
 #include "storage/lmgr.h"
 #include "storage/proc.h"
@@ -209,6 +210,14 @@ static SubTransactionId myTempNamespaceSubID = InvalidSubTransactionId;
  * of the GUC variable 'search_path'.
  */
 char	   *namespace_search_path = NULL;
+
+/* Catalog schema that TSQL uses */
+static char *SYS_NAMESPACE_NAME = "sys";
+
+relname_lookup_hook_type relname_lookup_hook = NULL;
+match_pltsql_func_call_hook_type match_pltsql_func_call_hook = NULL;
+is_bbf_tds_connection_hook_type is_bbf_tds_connection_hook = NULL;
+remove_db_name_in_schema_hook_type remove_db_name_in_schema_hook = NULL;
 
 
 /* Local functions */
@@ -520,7 +529,10 @@ RangeVarGetRelidExtended(const RangeVar *relation, LOCKMODE lockmode,
 								 errmsg("temporary tables cannot specify a schema name")));
 				}
 
-				relId = get_relname_relid(relation->relname, myTempNamespace);
+				if (relname_lookup_hook)
+					relId = (*relname_lookup_hook) (relation->relname, myTempNamespace);
+				else
+					relId = get_relname_relid(relation->relname, myTempNamespace);
 			}
 		}
 		else if (relation->schemaname)
@@ -532,7 +544,12 @@ RangeVarGetRelidExtended(const RangeVar *relation, LOCKMODE lockmode,
 			if (missing_ok && !OidIsValid(namespaceId))
 				relId = InvalidOid;
 			else
-				relId = get_relname_relid(relation->relname, namespaceId);
+			{
+				if (relname_lookup_hook)
+					relId = (*relname_lookup_hook) (relation->relname, namespaceId);
+				else
+					relId = get_relname_relid(relation->relname, namespaceId);
+			}
 		}
 		else
 		{
@@ -894,7 +911,10 @@ RelnameGetRelid(const char *relname)
 	{
 		Oid			namespaceId = lfirst_oid(l);
 
-		relid = get_relname_relid(relname, namespaceId);
+		if (relname_lookup_hook)
+			relid = (*relname_lookup_hook) (relname, namespaceId);
+		else
+			relid = get_relname_relid(relname, namespaceId);
 		if (OidIsValid(relid))
 			return relid;
 	}
@@ -1025,6 +1045,38 @@ TypenameGetTypidExtended(const char *typname, bool temp_ok)
 								ObjectIdGetDatum(namespaceId));
 		if (OidIsValid(typid))
 			return typid;
+	}
+
+	/* Not found in path */
+	return InvalidOid;
+}
+
+/*
+ * typenameGetSchemaOID
+ *		Try to resolve an unqualified datatype name in serach path,
+ *		Returns OID of the schema if type found in search path, else InvalidOid.
+ *
+ */
+Oid
+typenameGetSchemaOID(const char *typname, bool temp_ok)
+{
+	Oid			typid;
+	ListCell   *l;
+
+	recomputeNamespacePath();
+
+	foreach(l, activeSearchPath)
+	{
+		Oid			namespaceId = lfirst_oid(l);
+
+		if (!temp_ok && namespaceId == myTempNamespace)
+			continue;			/* do not look in temp namespace */
+
+		typid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
+								PointerGetDatum(typname),
+								ObjectIdGetDatum(namespaceId));
+		if (OidIsValid(typid))
+			return namespaceId;
 	}
 
 	/* Not found in path */
@@ -1249,6 +1301,7 @@ FuncnameGetCandidates(List *names, int nargs, List *argnames,
 		bool		use_defaults;
 		Oid			va_elem_type;
 		int		   *argnumbers = NULL;
+		List	   *defaults = NIL;
 		FuncCandidateList newResult;
 
 		*fgc_flags |= FGC_NAME_EXISTS;	/* the name is present in pg_proc */
@@ -1309,7 +1362,18 @@ FuncnameGetCandidates(List *names, int nargs, List *argnames,
 			}
 		}
 
-		if (argnames != NIL)
+		if (is_pltsql_language_oid(procform->prolang) &&
+			match_pltsql_func_call_hook)
+		{
+			if (!match_pltsql_func_call_hook(proctup, nargs, argnames,
+											 include_out_arguments,
+											 &argnumbers, &defaults,
+											 expand_defaults, expand_variadic,
+											 &use_defaults, &any_special,
+											 &variadic, &va_elem_type))
+				continue;
+		}
+		else if (argnames != NIL)
 		{
 			/*
 			 * Call uses named or mixed notation
@@ -1425,11 +1489,14 @@ FuncnameGetCandidates(List *names, int nargs, List *argnames,
 			/* Re-order the argument types into call's logical order */
 			for (int j = 0; j < pronargs; j++)
 				newResult->args[j] = proargtypes[argnumbers[j]];
+
+			newResult->tsql_argdefaults = defaults;
 		}
 		else
 		{
 			/* Simple positional case, just copy proargtypes as-is */
 			memcpy(newResult->args, proargtypes, pronargs * sizeof(Oid));
+			newResult->tsql_argdefaults = NIL;
 		}
 		if (variadic)
 		{
@@ -2412,8 +2479,37 @@ lookup_collation(const char *collname, Oid collnamespace, int32 encoding)
 							  PointerGetDatum(collname),
 							  Int32GetDatum(-1),
 							  ObjectIdGetDatum(collnamespace));
+
+
 	if (!HeapTupleIsValid(colltup))
-		return InvalidOid;
+	{
+		if (TranslateCollation_hook)
+		{
+			const char *xlatedCollname = (*TranslateCollation_hook) (collname, collnamespace, encoding);
+
+			if (NULL == xlatedCollname)
+				return InvalidOid;
+
+			colltup = SearchSysCache3(COLLNAMEENCNSP,
+									  PointerGetDatum(xlatedCollname),
+									  Int32GetDatum(-1),
+									  ObjectIdGetDatum(collnamespace));
+			
+			if (!HeapTupleIsValid(colltup))
+			{
+				/* Check for encoding-specific entry (exact match) */
+				colltup = SearchSysCache3(COLLNAMEENCNSP,
+										  PointerGetDatum(xlatedCollname),
+										  Int32GetDatum(encoding),
+										  ObjectIdGetDatum(collnamespace));
+				if (!HeapTupleIsValid(colltup))
+					return InvalidOid;
+			}
+		}
+		else
+			return InvalidOid;
+	}
+		
 	collform = (Form_pg_collation) GETSTRUCT(colltup);
 	if (collform->collprovider == COLLPROVIDER_ICU)
 	{
@@ -3611,10 +3707,16 @@ get_namespace_oid(const char *nspname, bool missing_ok)
 	oid = GetSysCacheOid1(NAMESPACENAME, Anum_pg_namespace_oid,
 						  CStringGetDatum(nspname));
 	if (!OidIsValid(oid) && !missing_ok)
+	{
+		if (sql_dialect == SQL_DIALECT_TSQL && remove_db_name_in_schema_hook)
+		{
+			nspname = (*remove_db_name_in_schema_hook)(nspname, "sch");
+		} 
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_SCHEMA),
 				 errmsg("schema \"%s\" does not exist", nspname)));
 
+	} 
 	return oid;
 }
 
@@ -3939,7 +4041,8 @@ GetSearchPathMatcher(MemoryContext context)
 			result->addTemp = true;
 		else
 		{
-			Assert(linitial_oid(schemas) == PG_CATALOG_NAMESPACE);
+			if (!(is_bbf_tds_connection_hook && !is_bbf_tds_connection_hook() && sql_dialect == SQL_DIALECT_TSQL))
+				Assert(linitial_oid(schemas) == PG_CATALOG_NAMESPACE);
 			result->addCatalog = true;
 		}
 		schemas = list_delete_first(schemas);
@@ -4005,6 +4108,14 @@ SearchPathMatchesCurrentEnvironment(SearchPathMatcher *path)
 	/* If path->addCatalog, next item should be pg_catalog. */
 	if (path->addCatalog)
 	{
+		if (is_bbf_tds_connection_hook && !is_bbf_tds_connection_hook() && sql_dialect == SQL_DIALECT_TSQL)
+		{
+			if (lc && lfirst_oid(lc) == get_namespace_oid(SYS_NAMESPACE_NAME, true))
+				lc = lnext(activeSearchPath, lc);
+			else
+				return false;
+		}
+
 		if (lc && lfirst_oid(lc) == PG_CATALOG_NAMESPACE)
 			lc = lnext(activeSearchPath, lc);
 		else
@@ -4314,6 +4425,13 @@ finalNamespacePath(List *oidlist, Oid *firstNS)
 	if (!list_member_oid(finalPath, PG_CATALOG_NAMESPACE))
 		finalPath = lcons_oid(PG_CATALOG_NAMESPACE, finalPath);
 
+	if (is_bbf_tds_connection_hook && !is_bbf_tds_connection_hook() && sql_dialect == SQL_DIALECT_TSQL)
+	{
+		Oid sys_oid = get_namespace_oid(SYS_NAMESPACE_NAME, true);
+		if (!list_member_oid(finalPath, sys_oid))
+			finalPath = lcons_oid(sys_oid, finalPath);
+	}
+
 	if (OidIsValid(myTempNamespace) &&
 		!list_member_oid(finalPath, myTempNamespace))
 		finalPath = lcons_oid(myTempNamespace, finalPath);
@@ -4536,6 +4654,11 @@ InitTempTableNamespace(void)
 		/* Advance command counter to make namespace visible */
 		CommandCounterIncrement();
 	}
+	else if (sql_dialect == SQL_DIALECT_TSQL && has_existing_enr_relations())
+	{
+		/* Cannot wipe out any ENR relations if any */
+		;
+	}
 	else
 	{
 		/*
@@ -4699,7 +4822,8 @@ RemoveTempRelations(Oid tempNamespaceId)
 					PERFORM_DELETION_INTERNAL |
 					PERFORM_DELETION_QUIETLY |
 					PERFORM_DELETION_SKIP_ORIGINAL |
-					PERFORM_DELETION_SKIP_EXTENSIONS);
+					PERFORM_DELETION_SKIP_EXTENSIONS |
+					PERFORM_DELETION_SKIP_ENR);
 }
 
 /*
@@ -4755,6 +4879,14 @@ check_search_path(char **newval, void **extra, GucSource source)
 	List	   *namelist;
 	bool		use_cache = (SearchPathCacheContext != NULL);
 
+	/* quick exit for babelfish when setting search path in fmgr_security_definer */
+	if (sql_dialect == SQL_DIALECT_TSQL && pltsql_check_search_path == false &&
+		is_bbf_tds_connection_hook && is_bbf_tds_connection_hook())
+	{
+		pltsql_check_search_path = true;
+		return true;
+	}
+	
 	/*
 	 * We used to try to check that the named schemas exist, but there are
 	 * many valid use-cases for having search_path settings that include
@@ -4818,6 +4950,26 @@ assign_search_path(const char *newval, void *extra)
 	 * recomputation may not be necessary.
 	 */
 	baseSearchPathValid = false;
+}
+
+/*
+ * assign_hook: do extra actions as needed when assigning the GUC. This function
+ * should also be invoked whenever changing the GUC value directly without
+ * set_config_option.
+ */
+void
+assign_sql_dialect(int newval, void *extra)
+{
+	/*
+	 * We only append sys to search path implictly for non tds connection
+	 * to babelfish database so no need to invalidate search path or its
+	 * cache for tds connections
+	 */
+	if (is_bbf_tds_connection_hook && is_bbf_tds_connection_hook())
+		return;
+
+	baseSearchPathValid = false;
+	searchPathCacheValid = false;
 }
 
 /*

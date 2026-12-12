@@ -73,11 +73,17 @@
 #include "access/transam.h"
 #include "access/xact.h"
 #include "access/xlog.h"
+#include "parser/parser.h"
 #include "storage/bufmgr.h"
 #include "storage/procarray.h"
 #include "utils/builtins.h"
 #include "utils/snapmgr.h"
+#include "utils/queryenvironment.h"
 
+table_variable_satisfies_visibility_hook_type table_variable_satisfies_visibility_hook = NULL;
+table_variable_satisfies_update_hook_type table_variable_satisfies_update_hook = NULL;
+table_variable_satisfies_vacuum_hook_type table_variable_satisfies_vacuum_hook = NULL;
+table_variable_satisfies_vacuum_horizon_hook_type table_variable_satisfies_vacuum_horizon_hook = NULL;
 
 /*
  * To be allowed to set hint bits, SetHintBits() needs to call
@@ -508,10 +514,14 @@ HeapTupleSatisfiesToast(HeapTuple htup, Snapshot snapshot,
  *	test for it themselves.)
  */
 TM_Result
-HeapTupleSatisfiesUpdate(HeapTuple htup, CommandId curcid,
+HeapTupleSatisfiesUpdate(Relation relation, HeapTuple htup, CommandId curcid,
 						 Buffer buffer)
 {
 	HeapTupleHeader tuple = htup->t_data;
+
+	/* See HeapTupleSatisfiesVisibility why */
+	if (IsTsqlTableVariable(relation))
+		return table_variable_satisfies_update_hook(htup, curcid, buffer);
 
 	Assert(ItemPointerIsValid(&htup->t_self));
 	Assert(htup->t_tableOid != InvalidOid);
@@ -1110,13 +1120,17 @@ HeapTupleSatisfiesMVCC(HeapTuple htup, Snapshot snapshot,
  * transaction has committed.
  */
 HTSV_Result
-HeapTupleSatisfiesVacuum(HeapTuple htup, TransactionId OldestXmin,
+HeapTupleSatisfiesVacuum(Relation relation, HeapTuple htup, TransactionId OldestXmin,
 						 Buffer buffer)
 {
 	TransactionId dead_after = InvalidTransactionId;
 	HTSV_Result res;
 
-	res = HeapTupleSatisfiesVacuumHorizon(htup, buffer, &dead_after);
+	/* See HeapTupleSatisfiesVisibility why */
+	if (IsTsqlTableVariable(relation))
+		return table_variable_satisfies_vacuum_hook(htup, OldestXmin, buffer);
+
+	res = HeapTupleSatisfiesVacuumHorizon(NULL, htup, buffer, &dead_after);
 
 	if (res == HEAPTUPLE_RECENTLY_DEAD)
 	{
@@ -1144,7 +1158,7 @@ HeapTupleSatisfiesVacuum(HeapTuple htup, TransactionId OldestXmin,
  * transaction aborted.
  */
 HTSV_Result
-HeapTupleSatisfiesVacuumHorizon(HeapTuple htup, Buffer buffer, TransactionId *dead_after)
+HeapTupleSatisfiesVacuumHorizon(Relation relation, HeapTuple htup, Buffer buffer, TransactionId *dead_after)
 {
 	HeapTupleHeader tuple = htup->t_data;
 
@@ -1153,6 +1167,10 @@ HeapTupleSatisfiesVacuumHorizon(HeapTuple htup, Buffer buffer, TransactionId *de
 	Assert(dead_after != NULL);
 
 	*dead_after = InvalidTransactionId;
+
+	/* See HeapTupleSatisfiesVisibility why */
+	if (IsTsqlTableVariable(relation))
+		return table_variable_satisfies_vacuum_horizon_hook(htup, buffer, dead_after);
 
 	/*
 	 * Has inserting transaction committed?
@@ -1350,7 +1368,7 @@ HeapTupleSatisfiesNonVacuumable(HeapTuple htup, Snapshot snapshot,
 	TransactionId dead_after = InvalidTransactionId;
 	HTSV_Result res;
 
-	res = HeapTupleSatisfiesVacuumHorizon(htup, buffer, &dead_after);
+	res = HeapTupleSatisfiesVacuumHorizon(NULL, htup, buffer, &dead_after);
 
 	if (res == HEAPTUPLE_RECENTLY_DEAD)
 	{
@@ -1687,24 +1705,35 @@ HeapTupleSatisfiesHistoricMVCC(HeapTuple htup, Snapshot snapshot,
  * call below).
  *
  * Returns the number of visible tuples.
+ *
+ * Babelfish T-SQL table variables use custom visibility rules implemented
+ * via a hook (the same one HeapTupleSatisfiesVisibility() dispatches to).
+ * For such relations, the hook is called for each tuple instead of
+ * HeapTupleSatisfiesMVCC().
  */
 int
-HeapTupleSatisfiesMVCCBatch(Snapshot snapshot, Buffer buffer,
-							int ntups,
+HeapTupleSatisfiesMVCCBatch(Relation relation, Snapshot snapshot,
+							Buffer buffer, int ntups,
 							BatchMVCCState *batchmvcc,
 							OffsetNumber *vistuples_dense)
 {
 	int			nvis = 0;
 	SetHintBitsState state = SHB_INITIAL;
+	bool		is_table_variable;
 
 	Assert(IsMVCCSnapshot(snapshot));
+
+	is_table_variable = (table_variable_satisfies_visibility_hook && IsTsqlTableVariable(relation));
 
 	for (int i = 0; i < ntups; i++)
 	{
 		bool		valid;
 		HeapTuple	tup = &batchmvcc->tuples[i];
 
-		valid = HeapTupleSatisfiesMVCC(tup, snapshot, buffer, &state);
+		if (is_table_variable)
+			valid = table_variable_satisfies_visibility_hook(tup, snapshot, buffer);
+		else
+			valid = HeapTupleSatisfiesMVCC(tup, snapshot, buffer, &state);
 		batchmvcc->visible[i] = valid;
 
 		if (likely(valid))
@@ -1731,8 +1760,15 @@ HeapTupleSatisfiesMVCCBatch(Snapshot snapshot, Buffer buffer,
  *	if so, the indicated buffer is marked dirty.
  */
 bool
-HeapTupleSatisfiesVisibility(HeapTuple htup, Snapshot snapshot, Buffer buffer)
+HeapTupleSatisfiesVisibility(Relation relation, HeapTuple htup, Snapshot snapshot, Buffer buffer)
 {
+	/*
+	* Babelfish extension has a different type of heap table but non-transactional.
+	* It is not worth introducing a new table AM because the new table still uses heap format.
+	*/
+	if (IsTsqlTableVariable(relation))
+		return table_variable_satisfies_visibility_hook(htup, snapshot, buffer);
+
 	switch (snapshot->snapshot_type)
 	{
 		case SNAPSHOT_MVCC:
@@ -1753,3 +1789,5 @@ HeapTupleSatisfiesVisibility(HeapTuple htup, Snapshot snapshot, Buffer buffer)
 
 	return false;				/* keep compiler quiet */
 }
+
+

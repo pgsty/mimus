@@ -154,6 +154,11 @@ ProcedureCreate(const char *procedureName,
 	 */
 	Assert(prosrc);
 
+	if (pltsql_get_object_owner_hook)
+	{
+		proowner = (*pltsql_get_object_owner_hook)(procNamespace, proowner);
+	}
+
 	parameterCount = parameterTypes->dim1;
 	if (parameterCount < 0 || parameterCount > FUNC_MAX_ARGS)
 		ereport(ERROR,
@@ -759,7 +764,7 @@ ProcedureCreate(const char *procedureName,
 			{
 				save_nestlevel = NewGUCNestLevel();
 				ProcessGUCArray(set_items,
-								(superuser() ? PGC_SUSET : PGC_USERSET),
+								GUC_CONTEXT_CONFIG,
 								PGC_S_SESSION,
 								GUC_ACTION_SAVE);
 			}

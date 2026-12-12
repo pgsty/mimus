@@ -17,20 +17,26 @@
 
 #include "access/detoast.h"
 #include "access/htup_details.h"
+#include "access/xact.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_language.h"
+#include "catalog/pg_namespace.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
+#include "commands/proclang.h"
 #include "executor/functions.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/miscnodes.h"
 #include "nodes/nodeFuncs.h"
+#include "parser/parser.h"
 #include "pgstat.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/fmgrtab.h"
 #include "utils/guc.h"
+#include "utils/guc_hooks.h"
 #include "utils/hsearch.h"
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
@@ -40,6 +46,10 @@
  */
 PGDLLIMPORT needs_fmgr_hook_type needs_fmgr_hook = NULL;
 PGDLLIMPORT fmgr_hook_type fmgr_hook = NULL;
+PGDLLIMPORT non_tsql_proc_entry_hook_type non_tsql_proc_entry_hook = NULL;
+PGDLLIMPORT get_func_language_oids_hook_type get_func_language_oids_hook = NULL;
+PGDLLIMPORT pgstat_function_wrapper_hook_type pgstat_function_wrapper_hook = NULL;
+bool pltsql_check_search_path = true;
 
 /*
  * Hashtable for fast lookup of external C functions
@@ -56,14 +66,13 @@ typedef struct
 
 static HTAB *CFuncHash = NULL;
 
-
 static void fmgr_info_cxt_security(Oid functionId, FmgrInfo *finfo, MemoryContext mcxt,
 								   bool ignore_security);
 static void fmgr_info_C_lang(Oid functionId, FmgrInfo *finfo, HeapTuple procedureTuple);
 static void fmgr_info_other_lang(Oid functionId, FmgrInfo *finfo, HeapTuple procedureTuple);
 static CFuncHashTabEntry *lookup_C_func(HeapTuple procedureTuple);
 static void record_C_func(HeapTuple procedureTuple,
-						  PGFunction user_fn, const Pg_finfo_record *inforec);
+			  PGFunction user_fn, const Pg_finfo_record *inforec);
 
 /* extern so it's callable via JIT */
 extern Datum fmgr_security_definer(PG_FUNCTION_ARGS);
@@ -206,6 +215,12 @@ fmgr_info_cxt_security(Oid functionId, FmgrInfo *finfo, MemoryContext mcxt,
 	if (!ignore_security &&
 		(procedureStruct->prosecdef ||
 		 !heap_attisnull(procedureTuple, Anum_pg_proc_proconfig, NULL) ||
+		 /*
+		  * If babelfishpg_tsql extension is installed, set proconfig of functions
+		  * to have sql_dialect be either postgres or tsql according to
+		  * their language.
+		  */
+		 (get_func_language_oids_hook != NULL) ||
 		 FmgrHookIsNeeded(functionId)))
 	{
 		finfo->fn_addr = fmgr_security_definer;
@@ -534,6 +549,36 @@ lookup_C_func(HeapTuple procedureTuple)
 	return NULL;				/* entry is out of date */
 }
 
+PGFunction
+lookup_C_func_by_oid(Oid fn_oid, char* probinstring, char* prosrcstring)
+{
+	PGFunction user_fn = NULL;
+
+	/* Lookup hash table CFuncHash If Functions are already cached */
+	if (CFuncHash != NULL)
+	{
+		CFuncHashTabEntry *entry;
+
+		entry = (CFuncHashTabEntry *)
+			hash_search(CFuncHash,
+						&fn_oid,
+						HASH_FIND,
+						NULL);
+		if (entry == NULL)
+			user_fn = NULL;			/* no such entry */
+		else
+			user_fn = entry->user_fn;			/* OK */
+	}
+	/*
+	 * If haven't found using CFuncHash hash table,
+	 * load the dynamically linked library to get the function
+	 */
+	if (user_fn == NULL)
+		user_fn = load_external_function(probinstring, prosrcstring, true, NULL);
+
+	return user_fn;
+}
+
 /*
  * record_C_func: enter (or update) info about a C function in the hash table
  */
@@ -618,6 +663,10 @@ struct fmgr_security_definer_cache
 	List	   *configHandles;	/* GUC handles to set, or NIL */
 	List	   *configValues;	/* GUC values to set, or NIL */
 	Datum		arg;			/* passthrough argument for plugin modules */
+	Oid         pronamespace;
+	char 		prokind;
+	Oid			prolang;
+	Oid         sys_nspoid;
 };
 
 /*
@@ -643,6 +692,25 @@ fmgr_security_definer(PG_FUNCTION_ARGS)
 			   *lc3;
 	int			save_nestlevel;
 	PgStat_FunctionCallUsage fcusage;
+	Oid			pltsql_lang_oid, pltsql_validator_oid;
+	bool		set_sql_dialect;
+	int			sql_dialect_value;
+	int			sql_dialect_value_old;
+	int			pg_dialect = SQL_DIALECT_PG;
+	int			tsql_dialect = SQL_DIALECT_TSQL;
+	int			sys_func_count = 0;
+	int			non_tsql_proc_count = 0;
+	void	   *newextra = NULL;
+
+	if (get_func_language_oids_hook)
+		get_func_language_oids_hook(&pltsql_lang_oid, &pltsql_validator_oid);
+	else
+	{
+		pltsql_lang_oid = InvalidOid;
+		pltsql_validator_oid = InvalidOid;
+	}
+
+	set_sql_dialect = pltsql_lang_oid != InvalidOid;
 
 	if (!fcinfo->flinfo->fn_extra)
 	{
@@ -668,6 +736,11 @@ fmgr_security_definer(PG_FUNCTION_ARGS)
 
 		if (procedureStruct->prosecdef)
 			fcache->userid = procedureStruct->proowner;
+		
+		fcache->prokind = procedureStruct->prokind;
+		fcache->prolang = procedureStruct->prolang;
+		fcache->pronamespace = procedureStruct->pronamespace;
+		fcache->sys_nspoid = InvalidOid;
 
 		datum = SysCacheGetAttr(PROCOID, tuple, Anum_pg_proc_proconfig,
 								&isnull);
@@ -728,6 +801,39 @@ fmgr_security_definer(PG_FUNCTION_ARGS)
 									  action, true, 0, false);
 	}
 
+	if (set_sql_dialect && IsTransactionState())
+	{
+		if ((fcache->prolang == pltsql_lang_oid) || (fcache->prolang == pltsql_validator_oid))
+			sql_dialect_value = tsql_dialect;
+		else
+		{
+			/* Record PG procedure entry */
+			if (fcache->sys_nspoid == InvalidOid)
+				fcache->sys_nspoid = get_namespace_oid("sys", false);
+
+			/*
+			 * For functions and C procs inside sys/pg_catalog,
+			 * handle errors TSQL way. Otherwise, error in simple
+			 * functions like cast/coerce will change TSQL behavior
+			 */
+			if ((fcache->pronamespace == fcache->sys_nspoid ||
+				 fcache->pronamespace == PG_CATALOG_NAMESPACE) &&
+				(fcache->prokind == PROKIND_FUNCTION ||
+				 fcache->prolang == ClanguageId ||
+				 fcache->prolang == INTERNALlanguageId))
+				sys_func_count = 1;
+			else
+				non_tsql_proc_count = 1;
+
+			non_tsql_proc_entry_hook(non_tsql_proc_count, sys_func_count);
+			sql_dialect_value = pg_dialect;
+		}
+
+		sql_dialect_value_old = sql_dialect;
+		sql_dialect = sql_dialect_value;
+		assign_sql_dialect(sql_dialect_value, newextra);
+	}
+
 	/* function manager hook */
 	if (fmgr_hook)
 		(*fmgr_hook) (FHET_START, &fcache->flinfo, &fcache->arg);
@@ -752,16 +858,39 @@ fmgr_security_definer(PG_FUNCTION_ARGS)
 		 * We could be calling either a regular or a set-returning function,
 		 * so we have to test to see what finalize flag to use.
 		 */
-		pgstat_end_function_usage(&fcusage,
-								  (fcinfo->resultinfo == NULL ||
-								   !IsA(fcinfo->resultinfo, ReturnSetInfo) ||
-								   ((ReturnSetInfo *) fcinfo->resultinfo)->isDone != ExprMultipleResult));
+		
+		if (pltsql_pgstat_end_function_usage_hook)
+		{
+			(*pltsql_pgstat_end_function_usage_hook)(fcinfo, &fcusage, fcache->prokind, 
+													 (fcinfo->resultinfo == NULL ||
+													  !IsA(fcinfo->resultinfo, ReturnSetInfo) ||
+													  ((ReturnSetInfo *) fcinfo->resultinfo)->isDone != ExprMultipleResult));
+		}
+		else
+		{
+			pgstat_end_function_usage(&fcusage,
+									  (fcinfo->resultinfo == NULL ||
+									   !IsA(fcinfo->resultinfo, ReturnSetInfo) ||
+									   ((ReturnSetInfo *) fcinfo->resultinfo)->isDone != ExprMultipleResult));
+		}
 	}
 	PG_CATCH();
 	{
 		fcinfo->flinfo = save_flinfo;
 		if (fmgr_hook)
 			(*fmgr_hook) (FHET_ABORT, &fcache->flinfo, &fcache->arg);
+
+		/*
+		 * TODO PG set commands cannot work with transaction commands
+		 * inside procedures. Fix it as part of larger interoperability
+		 * design for PG vs TSQL procedures.
+		 */
+		if (set_sql_dialect)
+		{
+			sql_dialect = sql_dialect_value_old;
+			assign_sql_dialect(sql_dialect_value_old, newextra);
+		}
+
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
@@ -770,9 +899,17 @@ fmgr_security_definer(PG_FUNCTION_ARGS)
 
 	if (fcache->configNames != NIL)
 		AtEOXact_GUC(true, save_nestlevel);
+	if (set_sql_dialect)
+	{
+		sql_dialect = sql_dialect_value_old;
+		assign_sql_dialect(sql_dialect_value_old, newextra);
+
+		if (sql_dialect_value == pg_dialect)
+			non_tsql_proc_entry_hook(non_tsql_proc_count * -1, sys_func_count * -1);
+	}
 	if (OidIsValid(fcache->userid))
 		SetUserIdAndSecContext(save_userid, save_sec_context);
-	if (fmgr_hook)
+	if (fmgr_hook && !set_sql_dialect)
 		(*fmgr_hook) (FHET_END, &fcache->flinfo, &fcache->arg);
 
 	return result;
@@ -2164,3 +2301,4 @@ CheckFunctionValidatorAccess(Oid validatorOid, Oid functionOid)
 
 	return true;
 }
+

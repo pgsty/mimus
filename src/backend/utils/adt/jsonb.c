@@ -606,6 +606,17 @@ JsonbToCStringWorker(StringInfo out, JsonbContainer *in, int estimated_len, bool
 	return out->data;
 }
 
+void
+jsonb_get_value(Datum val, bool is_null, JsonbValue *json, Oid val_type)
+{
+	JsonbInState state;
+	memset(&state, 0, sizeof(JsonbInState));
+	state.outcontext = CurrentMemoryContext;
+
+	add_jsonb(val, is_null, &state, val_type, false);
+	*json = *(state.result);
+}
+
 static void
 add_indent(StringInfo out, bool indent, int level)
 {

@@ -14,6 +14,7 @@
 #ifndef NAMESPACE_H
 #define NAMESPACE_H
 
+#include "access/htup.h"
 #include "nodes/primnodes.h"
 #include "storage/lockdefs.h"
 #include "storage/procnumber.h"
@@ -36,6 +37,7 @@ typedef struct _FuncCandidateList
 	int			nvargs;			/* number of args to become variadic array */
 	int			ndargs;			/* number of defaulted args */
 	int		   *argnumbers;		/* args' positional indexes, if named call */
+	List	   *tsql_argdefaults;    /* list of default args, only set for PL/tsql function */
 	Oid			args[FLEXIBLE_ARRAY_MEMBER];	/* arg types */
 }		   *FuncCandidateList;
 
@@ -95,6 +97,24 @@ typedef enum RVROption
 typedef void (*RangeVarGetRelidCallback) (const RangeVar *relation, Oid relId,
 										  Oid oldRelId, void *callback_arg);
 
+/*
+ * Hook for additional temporary relation lookup
+ */
+typedef Oid (*relname_lookup_hook_type) (const char *relname, Oid relnamespace);
+extern PGDLLEXPORT relname_lookup_hook_type relname_lookup_hook;
+typedef bool (*match_pltsql_func_call_hook_type) (HeapTuple proctup, int nargs, List *argnames,
+												  bool include_out_arguments, int **argnumbers,
+												  List **defaults, bool expand_defaults, bool expand_variadic,
+												  bool *use_defaults, bool *any_special,
+												  bool *variadic, Oid *va_elem_type);
+
+extern PGDLLIMPORT match_pltsql_func_call_hook_type match_pltsql_func_call_hook;
+typedef const char * (*remove_db_name_in_schema_hook_type) (const char *schema_name, const char *object_type);
+extern PGDLLIMPORT remove_db_name_in_schema_hook_type remove_db_name_in_schema_hook;
+
+typedef bool (*is_bbf_tds_connection_hook_type) (void);
+extern PGDLLEXPORT is_bbf_tds_connection_hook_type is_bbf_tds_connection_hook;
+
 #define RangeVarGetRelid(relation, lockmode, missing_ok) \
 	RangeVarGetRelidExtended(relation, lockmode, \
 							 (missing_ok) ? RVR_MISSING_OK : 0, NULL, NULL)
@@ -113,6 +133,7 @@ extern bool RelationIsVisible(Oid relid);
 
 extern Oid	TypenameGetTypid(const char *typname);
 extern Oid	TypenameGetTypidExtended(const char *typname, bool temp_ok);
+extern PGDLLEXPORT Oid	typenameGetSchemaOID(const char *typname, bool temp_ok);
 extern bool TypeIsVisible(Oid typid);
 
 extern FuncCandidateList FuncnameGetCandidates(List *names,

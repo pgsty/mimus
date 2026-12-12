@@ -129,6 +129,7 @@ extern bool check_restrict_nonsystem_relation_kind(char **newval, void **extra,
 extern void assign_restrict_nonsystem_relation_kind(const char *newval, void *extra);
 extern bool check_search_path(char **newval, void **extra, GucSource source);
 extern void assign_search_path(const char *newval, void *extra);
+extern void assign_sql_dialect(int newval, void *extra);
 extern bool check_serial_buffers(int *newval, void **extra, GucSource source);
 extern bool check_session_authorization(char **newval, void **extra, GucSource source);
 extern void assign_session_authorization(const char *newval, void *extra);
@@ -145,6 +146,8 @@ extern bool check_synchronous_standby_names(char **newval, void **extra,
 											GucSource source);
 extern void assign_synchronous_standby_names(const char *newval, void *extra);
 extern void assign_synchronous_commit(int newval, void *extra);
+extern void assign_lock_timeout(int newval, void *extra);
+extern void assign_default_transaction_isolation(int newval, void *extra);
 extern void assign_syslog_facility(int newval, void *extra);
 extern void assign_syslog_ident(const char *newval, void *extra);
 extern void assign_tcp_keepalives_count(int newval, void *extra);
@@ -185,5 +188,9 @@ extern bool check_synchronized_standby_slots(char **newval, void **extra,
 extern void assign_synchronized_standby_slots(const char *newval, void *extra);
 extern bool check_log_min_messages(char **newval, void **extra, GucSource source);
 extern void assign_log_min_messages(const char *newval, void *extra);
+
+/* Babelfish-specific hook for updating GUCs */
+typedef void (*guc_newval_hook_type) (const char *guc, bool boolVal, const char *strVal, int intVal);
+extern PGDLLEXPORT guc_newval_hook_type guc_newval_hook;
 
 #endif							/* GUC_HOOKS_H */

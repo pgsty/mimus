@@ -511,6 +511,7 @@ extern void InitPostgres(const char *in_dbname, Oid dboid,
 						 uint32 flags,
 						 char *out_dbname);
 extern void BaseInit(void);
+extern void	PerformAuthentication(struct Port *port);
 typedef bool (*ConnectionWarningFilter) (void);
 extern void StoreConnectionWarning(char *msg, char *detail,
 								   ConnectionWarningFilter filter);
@@ -532,6 +533,7 @@ extern void AddToDataDirLockFile(int target_line, const char *str);
 extern bool RecheckDataDirLockFile(void);
 extern void ValidatePgVersion(const char *path);
 extern void register_builtin_dynamic_managers(void);
+extern PGDLLEXPORT void load_libraries(const char *libraries, const char *gucname, bool restricted);
 extern void process_shared_preload_libraries(void);
 extern void process_session_preload_libraries(void);
 extern void process_shmem_requests(void);
@@ -539,7 +541,7 @@ extern void pg_bindtextdomain(const char *domain);
 extern bool has_rolreplication(Oid roleid);
 
 typedef void (*shmem_request_hook_type) (void);
-extern PGDLLIMPORT shmem_request_hook_type shmem_request_hook;
+extern PGDLLEXPORT shmem_request_hook_type shmem_request_hook;
 
 extern Size EstimateClientConnectionInfoSpace(void);
 extern void SerializeClientConnectionInfo(Size maxsize, char *start_address);

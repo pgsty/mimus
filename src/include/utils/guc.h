@@ -79,6 +79,8 @@ typedef enum
 	PGC_USERSET,
 } GucContext;
 
+#define GUC_CONTEXT_CONFIG (superuser() ? PGC_SUSET : PGC_USERSET)
+
 /*
  * The following type records the source of the current setting.  A
  * new setting can only take effect if the previous setting had the
@@ -304,9 +306,16 @@ extern PGDLLIMPORT double log_statement_sample_rate;
 extern PGDLLIMPORT double log_xact_sample_rate;
 extern PGDLLIMPORT char *backtrace_functions;
 
+extern bool pltsql_recursive_triggers;
+
 extern PGDLLIMPORT int temp_file_limit;
 
 extern PGDLLIMPORT int num_temp_buffers;
+
+extern PGDLLIMPORT int temp_oid_buffer_start;
+extern PGDLLIMPORT int temp_oid_buffer_size;
+
+extern PGDLLIMPORT bool temp_table_xact_support;
 
 extern PGDLLIMPORT char *cluster_name;
 extern PGDLLIMPORT char *ConfigFileName;

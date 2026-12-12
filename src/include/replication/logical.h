@@ -11,8 +11,10 @@
 
 #include "access/xlog.h"
 #include "access/xlogreader.h"
+#include "nodes/execnodes.h"
 #include "replication/output_plugin.h"
 #include "replication/slot.h"
+#include "utils/relcache.h"
 
 struct LogicalDecodingContext;
 
@@ -148,6 +150,9 @@ extern bool filter_prepare_cb_wrapper(LogicalDecodingContext *ctx,
 extern bool filter_by_origin_cb_wrapper(LogicalDecodingContext *ctx, ReplOriginId origin_id);
 extern void ResetLogicalStreamingState(void);
 extern void UpdateDecodingStats(LogicalDecodingContext *ctx);
+
+typedef void (*logicalrep_modify_slot_hook_type)(Relation rel, EState *estate, TupleTableSlot *slot);
+extern PGDLLEXPORT logicalrep_modify_slot_hook_type logicalrep_modify_slot_hook;
 
 extern XLogRecPtr LogicalReplicationSlotCheckPendingWal(XLogRecPtr end_of_wal,
 														XLogRecPtr scan_cutoff_lsn);

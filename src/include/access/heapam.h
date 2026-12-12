@@ -346,6 +346,22 @@ typedef struct PruneFreezeResult
  * ----------------
  */
 
+/* Hook for plugins to get control with visibility without providing a separate AM */
+typedef bool (*table_variable_satisfies_visibility_hook_type) (
+	HeapTuple stup, Snapshot snapshot, Buffer buffer);
+extern PGDLLEXPORT table_variable_satisfies_visibility_hook_type table_variable_satisfies_visibility_hook;
+
+typedef TM_Result (*table_variable_satisfies_update_hook_type) (
+	HeapTuple stup, CommandId curcid, Buffer buffer);
+extern PGDLLEXPORT table_variable_satisfies_update_hook_type table_variable_satisfies_update_hook;
+
+typedef HTSV_Result (*table_variable_satisfies_vacuum_hook_type) (
+	HeapTuple stup, TransactionId OldestXmin, Buffer buffer);
+extern PGDLLEXPORT table_variable_satisfies_vacuum_hook_type table_variable_satisfies_vacuum_hook;
+
+typedef HTSV_Result (*table_variable_satisfies_vacuum_horizon_hook_type) (
+	HeapTuple htup, Buffer buffer, TransactionId *dead_after);
+extern PGDLLEXPORT table_variable_satisfies_vacuum_horizon_hook_type table_variable_satisfies_vacuum_horizon_hook;
 
 extern TableScanDesc heap_beginscan(Relation relation, Snapshot snapshot,
 									int nkeys, ScanKey key,
@@ -476,13 +492,13 @@ extern bool heap_page_is_all_visible(Relation rel, Buffer buf,
 #endif
 
 /* in heap/heapam_visibility.c */
-extern bool HeapTupleSatisfiesVisibility(HeapTuple htup, Snapshot snapshot,
+extern bool HeapTupleSatisfiesVisibility(Relation relation, HeapTuple htup, Snapshot snapshot,
 										 Buffer buffer);
-extern TM_Result HeapTupleSatisfiesUpdate(HeapTuple htup, CommandId curcid,
+extern TM_Result HeapTupleSatisfiesUpdate(Relation relation, HeapTuple htup, CommandId curcid,
 										  Buffer buffer);
-extern HTSV_Result HeapTupleSatisfiesVacuum(HeapTuple htup, TransactionId OldestXmin,
+extern HTSV_Result HeapTupleSatisfiesVacuum(Relation relation, HeapTuple htup, TransactionId OldestXmin,
 											Buffer buffer);
-extern HTSV_Result HeapTupleSatisfiesVacuumHorizon(HeapTuple htup, Buffer buffer,
+extern HTSV_Result HeapTupleSatisfiesVacuumHorizon(Relation relation, HeapTuple htup, Buffer buffer,
 												   TransactionId *dead_after);
 extern void HeapTupleSetHintBits(HeapTupleHeader tuple, Buffer buffer,
 								 uint16 infomask, TransactionId xid);
@@ -502,8 +518,8 @@ typedef struct BatchMVCCState
 	bool		visible[MaxHeapTuplesPerPage];
 } BatchMVCCState;
 
-extern int	HeapTupleSatisfiesMVCCBatch(Snapshot snapshot, Buffer buffer,
-										int ntups,
+extern int	HeapTupleSatisfiesMVCCBatch(Relation relation, Snapshot snapshot,
+										Buffer buffer, int ntups,
 										BatchMVCCState *batchmvcc,
 										OffsetNumber *vistuples_dense);
 

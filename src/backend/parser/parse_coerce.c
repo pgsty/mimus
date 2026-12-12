@@ -26,16 +26,25 @@
 #include "catalog/pg_type.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "parser/parser.h" /* needed for sql_dialect */
 #include "parser/parse_coerce.h"
 #include "parser/parse_relation.h"
 #include "parser/parse_type.h"
 #include "utils/builtins.h"
 #include "utils/datum.h"		/* needed for datumIsEqual() */
+#include "utils/guc.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 
+find_coercion_pathway_hook_type find_coercion_pathway_hook = NULL;
+determine_datatype_precedence_hook_type determine_datatype_precedence_hook = NULL;
+is_tsql_base_datatype_hook_type is_tsql_base_datatype_hook = NULL;
+coerce_string_literal_hook_type coerce_string_literal_hook = NULL;
+validate_implicit_conversion_from_string_literal_hook_type validate_implicit_conversion_from_string_literal_hook = NULL;
+select_common_type_hook_type select_common_type_hook = NULL;
+select_common_typmod_hook_type select_common_typmod_hook = NULL;
 
 static Node *coerce_type_typmod(Node *node,
 								Oid targetTypeId, int32 targetTypMod,
@@ -179,6 +188,10 @@ coerce_type(ParseState *pstate, Node *node,
 		/* no conversion needed */
 		return node;
 	}
+	if (nodeTag((Node*)node) == T_SetToDefault)
+	{
+		return node;
+	}
 	if (targetTypeId == ANYOID ||
 		targetTypeId == ANYELEMENTOID ||
 		targetTypeId == ANYNONARRAYOID ||
@@ -315,17 +328,46 @@ coerce_type(ParseState *pstate, Node *node,
 		setup_parser_errposition_callback(&pcbstate, pstate, con->location);
 
 		/*
+		 * Other than PG, T-SQL may forbid casting from string literal to certain datatypes (i.e. binary, varbinary)
+		 */
+		if (sql_dialect == SQL_DIALECT_TSQL && validate_implicit_conversion_from_string_literal_hook && ccontext != COERCION_EXPLICIT)
+			(*validate_implicit_conversion_from_string_literal_hook) (newcon, DatumGetCString(con->constvalue));
+
+		/*
 		 * We assume here that UNKNOWN's internal representation is the same
 		 * as CSTRING.
 		 */
-		if (!con->constisnull)
-			newcon->constvalue = stringTypeDatum(baseType,
-												 DatumGetCString(con->constvalue),
-												 inputTypeMod);
+		if (sql_dialect == SQL_DIALECT_TSQL && coerce_string_literal_hook)
+		{
+			/*
+			 * T-SQL has different rules for string literal datatype coercions
+			 */
+			result = (*coerce_string_literal_hook) (targetTypeId,
+												  targetTypeMod, baseTypeMod,
+												  newcon, DatumGetCString(con->constvalue),
+												  ccontext, cformat, location);
+			if (result)
+			{
+				cancel_parser_errposition_callback(&pcbstate);
+				ReleaseSysCache(baseType);
+				return result;
+			}
+			/*
+			 * If the result is NULL, the newcon should be already updated properly.
+			 * Keep advancing the code.
+			 */
+		}
 		else
-			newcon->constvalue = stringTypeDatum(baseType,
-												 NULL,
-												 inputTypeMod);
+		{
+			if (!con->constisnull)
+				newcon->constvalue = stringTypeDatum(baseType,
+													DatumGetCString(con->constvalue),
+													inputTypeMod);
+			else
+				newcon->constvalue = stringTypeDatum(baseType,
+													NULL,
+													inputTypeMod);
+		}
 
 		/*
 		 * If it's a varlena value, force it to be in non-expanded
@@ -425,12 +467,6 @@ coerce_type(ParseState *pstate, Node *node,
 									   &cformat, &funcId);
 	if (pathtype != COERCION_PATH_NONE)
 	{
-		Oid			baseTypeId;
-		int32		baseTypeMod;
-
-		baseTypeMod = targetTypeMod;
-		baseTypeId = getBaseTypeAndTypmod(targetTypeId, &baseTypeMod);
-
 		if (pathtype != COERCION_PATH_RELABELTYPE)
 		{
 			/*
@@ -440,6 +476,12 @@ coerce_type(ParseState *pstate, Node *node,
 			 * and we need to extract the correct typmod to use from the
 			 * domain's typtypmod.
 			 */
+			Oid			baseTypeId;
+			int32		baseTypeMod;
+
+			baseTypeMod = targetTypeMod;
+			baseTypeId = getBaseTypeAndTypmod(targetTypeId, &baseTypeMod);
+
 			result = build_coercion_expression(node, pathtype, funcId,
 											   baseTypeId, baseTypeMod,
 											   ccontext, cformat, location);
@@ -456,6 +498,16 @@ coerce_type(ParseState *pstate, Node *node,
 		}
 		else
 		{
+			int32		baseTypeMod;
+
+			/*
+			 * targetTypeMod is allowed for a domain only if enable_domain_typmod
+			 * is enabled when the domain is created. Use the targetTypeMod if
+			 * it is specified for a domain. Otherwise use -1, in which case
+			 * the baseTypeMod of the domain will be used in coerce_to_domain().
+			 */
+			baseTypeMod = targetTypeMod > 0 ?  targetTypeMod : -1;
+
 			/*
 			 * We don't need to do a physical conversion, but we do need to
 			 * attach a RelabelType node so that the expression will be seen
@@ -465,8 +517,7 @@ coerce_type(ParseState *pstate, Node *node,
 			 * that must be accounted for.  If the destination is a domain
 			 * then we won't need a RelabelType node.
 			 */
-			result = coerce_to_domain(node, baseTypeId, baseTypeMod,
-									  targetTypeId,
+			result = coerce_to_domain(node, InvalidOid, baseTypeMod, targetTypeId,
 									  ccontext, cformat, location,
 									  false);
 			if (result == node)
@@ -676,8 +727,10 @@ can_coerce_type(int nargs, const Oid *input_typeids, const Oid *target_typeids,
  * Create an expression tree to represent coercion to a domain type.
  *
  * 'arg': input expression
- * 'baseTypeId': base type of domain
- * 'baseTypeMod': base type typmod of domain
+ * 'baseTypeId': base type of domain, if known (pass InvalidOid if caller
+ *		has not bothered to look this up)
+ * 'baseTypeMod': base type typmod of domain, if known (pass -1 if caller
+ *		has not bothered to look this up)
  * 'typeId': target type to coerce to
  * 'ccontext': context indicator to control coercions
  * 'cformat': coercion display format
@@ -692,9 +745,15 @@ coerce_to_domain(Node *arg, Oid baseTypeId, int32 baseTypeMod, Oid typeId,
 				 bool hideInputCoercion)
 {
 	CoerceToDomain *result;
+	HeapTuple      tuple;
+	Form_pg_type   type_tuple;
+	char           *type_name,
+		       *type_nsp;
 
-	/* We now require the caller to supply correct baseTypeId/baseTypeMod */
-	Assert(OidIsValid(baseTypeId));
+
+	/* Get the base type if it hasn't been supplied */
+	if (baseTypeId == InvalidOid)
+		baseTypeId = getBaseTypeAndTypmod(typeId, &baseTypeMod);
 
 	/* If it isn't a domain, return the node as it was passed in */
 	if (baseTypeId == typeId)
@@ -733,6 +792,30 @@ coerce_to_domain(Node *arg, Oid baseTypeId, int32 baseTypeMod, Oid typeId,
 	/* resultcollid will be set by parse_collate.c */
 	result->coercionformat = cformat;
 	result->location = location;
+
+	/*
+	 * tdsprotocol.c requires the correct typmod (instead of -1) for
+	 * sys domains to be passed down. See PrepareRowDescription for deails.
+	 * These sys domains are allowed to have typmod:
+	 * sys.nvarchar, sys.nchar, sys.varbinary, sys.binary, sys.decimal
+	 */
+	tuple = SearchSysCache1(TYPEOID, ObjectIdGetDatum(typeId));
+	if (!HeapTupleIsValid(tuple))
+		elog(ERROR, "cache lookup failed for type %u", typeId);
+	type_tuple = (Form_pg_type) GETSTRUCT(tuple);
+	type_name = NameStr(type_tuple->typname);
+	type_nsp = get_namespace_name(type_tuple->typnamespace);
+	ReleaseSysCache(tuple);
+
+	if (strcmp(type_nsp, "sys") == 0 &&
+		(strcmp(type_name, "nvarchar") == 0 ||
+		 strcmp(type_name, "nchar") == 0 ||
+		 strcmp(type_name, "varbinary") == 0 ||
+		 strcmp(type_name, "binary") == 0 ||
+		 strcmp(type_name, "decimal") == 0 ||
+		 strcmp(type_name, "smallmoney") == 0||
+		 strcmp(type_name, "money") == 0))
+		result->resulttypmod = baseTypeMod;
 
 	return (Node *) result;
 }
@@ -1362,6 +1445,13 @@ select_common_type(ParseState *pstate, List *exprs, const char *context,
 	bool		pispreferred;
 	ListCell   *lc;
 
+	if (select_common_type_hook)
+	{
+		Oid result = (*select_common_type_hook)(pstate, exprs, context, which_expr);
+		if (result != InvalidOid)
+			return result;
+	}
+
 	Assert(exprs != NIL);
 	pexpr = (Node *) linitial(exprs);
 	lc = list_second_cell(exprs);
@@ -1660,6 +1750,13 @@ select_common_typmod(ParseState *pstate, List *exprs, Oid common_type)
 	ListCell   *lc;
 	bool		first = true;
 	int32		result = -1;
+
+	if (select_common_typmod_hook)
+	{
+		result = (*select_common_typmod_hook)(pstate, exprs, common_type);
+		if (result != -1)
+			return result;
+	}
 
 	foreach(lc, exprs)
 	{
@@ -3233,8 +3330,24 @@ lookup_coercion_pathway(Oid targetTypeId, Oid sourceTypeId,
 {
 	CoercionPathType result = COERCION_PATH_NONE;
 	HeapTuple	tuple;
+	const char *dump_restore = GetConfigOption("babelfishpg_tsql.dump_restore", true, false);
 
 	*funcid = InvalidOid;
+
+	/*
+	 * T-SQL allows more implicit casting in general.
+	 * check if rules (defiend with "assignment" property) is supported in T-SQL
+	 */
+	if ((sql_dialect == SQL_DIALECT_TSQL ||
+	    (dump_restore && strcmp(dump_restore, "on") == 0)) && /* execute hook if dialect is T-SQL or while restoring babelfish database */
+	    find_coercion_pathway_hook != NULL)
+	{
+		result = find_coercion_pathway_hook(sourceTypeId, targetTypeId, ccontext, funcid);
+
+		/* Found overwritten cast rule in T-SQL. use it. */
+		if (result != COERCION_PATH_NONE)
+			return result;
+	}
 
 	/* Perhaps the types are domains; if so, look at their base types */
 	if (OidIsValid(sourceTypeId))

@@ -19,6 +19,7 @@
 #include "miscadmin.h"
 #include "nodes/execnodes.h"
 #include "nodes/nodeFuncs.h"
+#include "parser/parser.h"
 #include "nodes/pathnodes.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
@@ -33,6 +34,8 @@ static bool planstate_walk_members(PlanState **planstates, int nplans,
 								   planstate_tree_walker_callback walker,
 								   void *context);
 
+coalesce_typmod_hook_type coalesce_typmod_hook = NULL;
+exprTypmod_hook_type exprTypmod_hook = NULL;
 
 /*
  *	exprType -
@@ -461,6 +464,9 @@ exprTypmod(const Node *expr)
 				int32		typmod;
 				ListCell   *arg;
 
+				if (coalesce_typmod_hook && cexpr->tsql_is_null)
+					return (*coalesce_typmod_hook)(cexpr);
+
 				if (exprType((Node *) linitial(cexpr->args)) != coalescetype)
 					return -1;
 				typmod = exprTypmod((Node *) linitial(cexpr->args));
@@ -539,6 +545,10 @@ exprTypmod(const Node *expr)
 		default:
 			break;
 	}
+
+	if (exprTypmod_hook)
+		return exprTypmod_hook(NULL, (Node *) expr);
+
 	return -1;
 }
 
@@ -1071,6 +1081,12 @@ exprCollation(const Node *expr)
 			coll = InvalidOid;	/* keep compiler quiet */
 			break;
 	}
+
+	if (sql_dialect == SQL_DIALECT_TSQL &&
+		coll == DEFAULT_COLLATION_OID &&
+		(nodeTag(expr) == T_Const || nodeTag(expr) == T_Param) )
+		coll = CLUSTER_COLLATION_OID();
+
 	return coll;
 }
 
@@ -4034,6 +4050,7 @@ raw_expression_tree_walker_impl(Node *node,
 		case T_Boolean:
 		case T_String:
 		case T_BitString:
+		case T_TSQL_HexString:
 		case T_ParamRef:
 		case T_A_Const:
 		case T_A_Star:

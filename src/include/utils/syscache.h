@@ -22,8 +22,21 @@
 
 #include "catalog/syscache_ids.h"	/* IWYU pragma: export */
 
+/*
+ *		struct cachedesc: information defining a single syscache
+ */
+struct cachedesc
+{
+	Oid			reloid;			/* OID of the relation being cached */
+	Oid			indoid;			/* OID of index relation for this cache */
+	int			nkeys;			/* # of keys needed for cache lookup */
+	int			key[4];			/* attribute numbers of key attrs */
+	int			nbuckets;		/* number of hash buckets for this cache */
+};
+
 extern void InitCatalogCache(void);
 extern void InitCatalogCachePhase2(void);
+extern void InitExtensionCatalogCache(struct cachedesc *cacheinfo, int startid, int cachelength);
 
 extern HeapTuple SearchSysCache(SysCacheIdentifier cacheId,
 								Datum key1, Datum key2, Datum key3, Datum key4);

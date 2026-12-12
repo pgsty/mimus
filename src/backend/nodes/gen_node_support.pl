@@ -847,6 +847,12 @@ _equal${n}(const $n *a, const $n *b)
 			print $cff "\tCOPY_SCALAR_FIELD($f);\n" unless $copy_ignore;
 			print $eff "\tCOMPARE_SCALAR_FIELD($f);\n" unless $equal_ignore;
 		}
+		elsif ($t eq 'void*' && ($f eq 'retdesc' || $f eq 'dest') && $n eq 'CallStmt')
+		{
+			# Babelfish-specific type override
+			print $cff "\tCOPY_SCALAR_FIELD($f);\n" unless $copy_ignore;
+			print $eff "\tCOMPARE_SCALAR_FIELD($f);\n" unless $equal_ignore;
+		}
 		else
 		{
 			die
@@ -1199,6 +1205,11 @@ _read${n}(void)
 		local_node->methods = methods;
 	}
 ! unless $no_read;
+		}
+		elsif ($t eq 'void*' && ($f eq 'retdesc' || $f eq 'dest') && $n eq 'CallStmt')
+		{
+			# Babelfish-specific type override
+			# do nothing
 		}
 		else
 		{

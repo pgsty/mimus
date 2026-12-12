@@ -42,6 +42,8 @@
 #include "catalog/pg_type.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#include "parser/parser.h"
+#include "parser/parse_type.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
@@ -1427,6 +1429,21 @@ get_language_name(Oid langoid, bool missing_ok)
 		elog(ERROR, "cache lookup failed for language %u",
 			 langoid);
 	return NULL;
+}
+
+bool
+is_pltsql_language_oid(Oid langoid)
+{
+	Oid		pltsql_lang_oid = InvalidOid;
+	Oid		pltsql_validator_oid = InvalidOid;
+
+	if (get_func_language_oids_hook)
+		get_func_language_oids_hook(&pltsql_lang_oid, &pltsql_validator_oid);
+
+	if (OidIsValid(pltsql_lang_oid) && langoid == pltsql_lang_oid)
+		return true;
+
+	return false;
 }
 
 /*				---------- OPCLASS CACHE ----------						 */
@@ -2870,9 +2887,22 @@ getBaseTypeAndTypmod(Oid typid, int32 *typmod)
 			break;
 		}
 
-		Assert(*typmod == -1);
 		typid = typTup->typbasetype;
-		*typmod = typTup->typtypmod;
+
+		/*
+		 * Usually typmod is not allowed for domain. But
+		 * enable_domain_typmod enables typmod to be used with
+		 * domains. So if typmod is specified for such a domain, we don't
+		 * look up the base typmod in typTup->typtypmod.
+		 * Only lookup typtypmod (the original typmod in create domain, e.g. create
+		 * domain varchar10 as varchar(10), 10 is typtypmod) if typmod is not
+		 * specified.
+		 * Typmod is allowed for domain only when enable_domain_typmod
+		 * is enabled when executing the CREATE DOMAIN Statement,
+		 * see DefineDomain for details.
+		 */
+		if (*typmod == -1)
+			*typmod = typTup->typtypmod;
 
 		ReleaseSysCache(tup);
 	}
@@ -3378,6 +3408,12 @@ get_typcollation(Oid typid)
 		Oid			result;
 
 		result = typtup->typcollation;
+
+		if (handle_default_collation_hook)
+		{
+			result = (*handle_default_collation_hook)((Type) tp, true);
+		}
+
 		ReleaseSysCache(tp);
 		return result;
 	}

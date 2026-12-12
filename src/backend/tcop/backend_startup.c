@@ -31,6 +31,7 @@
 #include "miscadmin.h"
 #include "postmaster/postmaster.h"
 #include "postmaster/protocol_extension.h"
+#include "postmaster/bbf_protocol.h"
 #include "replication/walsender.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
@@ -73,9 +74,10 @@ typedef struct PendingCancelRequest
 	uint8		cancel_key[STARTUP_CANCEL_KEY_MAX];
 } PendingCancelRequest;
 
-static void BackendInitialize(ClientSocket *client_sock, CAC_state cac);
-static int	ProcessSSLStartup(Port *port);
-static int	ProcessStartupPacket(Port *port, PendingCancelRequest *cancel_req);
+/* The startup callback and BackendInitialize run once in the same child. */
+static PendingCancelRequest pending_cancel;
+
+static void BackendInitialize(ClientSocket *client_sock, CAC_state cac, BbfProtocolConfig *protocol_config);
 static void ProcessCancelRequestPacket(Port *port, void *pkt, int pktlen,
 									   PendingCancelRequest *cancel_req);
 static void SendNegotiateProtocolVersion(List *unrecognized_protocol_options);
@@ -124,7 +126,7 @@ BackendMain(const void *startup_data, size_t startup_data_len)
 #endif
 
 	/* Perform additional initialization and collect startup packet */
-	BackendInitialize(MyClientSocket, bsdata->canAcceptConnections);
+	BackendInitialize(MyClientSocket, bsdata->canAcceptConnections, bsdata->protocol_config);
 
 	/*
 	 * Create a per-backend PGPROC struct in shared memory.  We must do this
@@ -138,7 +140,7 @@ BackendMain(const void *startup_data, size_t startup_data_len)
 	 */
 	MemoryContextSwitchTo(TopMemoryContext);
 
-	PostgresMain(MyProcPort->database_name, MyProcPort->user_name);
+	(MyProcPort->protocol_config->fn_mainfunc)(MyProcPort);
 }
 
 
@@ -155,7 +157,7 @@ BackendMain(const void *startup_data, size_t startup_data_len)
  * but have not yet set up most of our local pointers to shmem structures.
  */
 static void
-BackendInitialize(ClientSocket *client_sock, CAC_state cac)
+BackendInitialize(ClientSocket *client_sock, CAC_state cac, BbfProtocolConfig *protocol_config)
 {
 	int			status;
 	int			ret;
@@ -164,7 +166,6 @@ BackendInitialize(ClientSocket *client_sock, CAC_state cac)
 	char		remote_port[NI_MAXSERV];
 	StringInfoData ps_data;
 	MemoryContext oldcontext;
-	PendingCancelRequest cancel_req = {0};
 
 	/* Tell fd.c about the long-lived FD associated with the client_sock */
 	ReserveExternalFD();
@@ -192,7 +193,8 @@ BackendInitialize(ClientSocket *client_sock, CAC_state cac)
 	 * aren't in the postmaster process anymore.
 	 */
 	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
-	port = MyProcPort = pq_init(client_sock);
+	port = MyProcPort = (protocol_config->fn_init)(client_sock);
+	port->protocol_config = protocol_config;
 	MemoryContextSwitchTo(oldcontext);
 
 	/* Is this connection served by a protocol extension? */
@@ -334,14 +336,15 @@ BackendInitialize(ClientSocket *client_sock, CAC_state cac)
 	}
 	else
 	{
-		/* Handle direct SSL handshake before the native startup packet. */
-		status = ProcessSSLStartup(port);
+		/* Handle protocol-specific direct SSL handshake */
+		status = port->protocol_config->fn_direct_ssl_handshake(port);
 
 		/*
-		 * Receive the startup packet; cancel requests are dispatched later.
+		 * Receive the startup packet, which may be a cancel request, in which
+		 * case it is delayed for later dispatch.
 		 */
 		if (status == STATUS_OK)
-			status = ProcessStartupPacket(port, &cancel_req);
+			status = (port->protocol_config->fn_start)(port);
 	}
 
 	/*
@@ -418,10 +421,10 @@ BackendInitialize(ClientSocket *client_sock, CAC_state cac)
 	 * Now that STARTUP_PACKET_TIMEOUT is disabled and SIGTERM is blocked, it
 	 * is safe to touch shared memory.  Fire the cancel request.
 	 */
-	if (cancel_req.valid)
-		SendCancelRequest(cancel_req.backendPID,
-						  cancel_req.cancel_key,
-						  cancel_req.cancel_key_len);
+	if (pending_cancel.valid)
+		SendCancelRequest(pending_cancel.backendPID,
+						  pending_cancel.cancel_key,
+						  pending_cancel.cancel_key_len);
 
 	/*
 	 * Stop here if it was bad or a cancel packet.  ProcessStartupPacket
@@ -456,7 +459,7 @@ BackendInitialize(ClientSocket *client_sock, CAC_state cac)
  * This happens before the startup packet so we are careful not to actually
  * read any bytes from the stream if it's not a direct SSL connection.
  */
-static int
+int
 ProcessSSLStartup(Port *port)
 {
 	int			firstbyte;
@@ -541,8 +544,8 @@ reject:
  * if we detect a communications failure.)
  *
  */
-static int
-ProcessStartupPacket(Port *port, PendingCancelRequest *cancel_req)
+int
+ProcessStartupPacket(Port *port)
 {
 	int32		len;
 	char	   *buf = NULL;
@@ -633,7 +636,7 @@ retry:
 
 	if (proto == CANCEL_REQUEST_CODE)
 	{
-		ProcessCancelRequestPacket(port, buf, len, cancel_req);
+		ProcessCancelRequestPacket(port, buf, len, &pending_cancel);
 		/* Not really an error, but we don't want to proceed further */
 		goto fail;
 	}

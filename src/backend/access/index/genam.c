@@ -32,6 +32,7 @@
 #include "utils/acl.h"
 #include "utils/injection_point.h"
 #include "utils/lsyscache.h"
+#include "utils/queryenvironment.h"
 #include "utils/rel.h"
 #include "utils/rls.h"
 #include "utils/ruleutils.h"
@@ -406,6 +407,10 @@ systable_beginscan(Relation heapRelation,
 	sysscan->heap_rel = heapRelation;
 	sysscan->irel = irel;
 	sysscan->slot = table_slot_create(heapRelation, NULL);
+	sysscan->enr = false;
+	sysscan->enr_tuplist = NULL;
+	sysscan->enr_tuplist_i = 0;
+	sysscan->enr_tuplist_flags = 0;
 
 	if (snapshot == NULL)
 	{
@@ -428,7 +433,13 @@ systable_beginscan(Relation heapRelation,
 	if (TransactionIdIsValid(CheckXidAlive))
 		bsysscan = true;
 
-	if (irel)
+	/* Catalog tuples for ENR are not in the on-disk catalogs */
+	if (ENRGetSystableScan(heapRelation, indexId, nkeys, key, &sysscan->enr_tuplist, &sysscan->enr_tuplist_i, &sysscan->enr_tuplist_flags))
+	{
+		sysscan->enr = true;
+		index_close(sysscan->irel, AccessShareLock);
+	}
+	else if (irel)
 	{
 		int			i;
 		ScanKey		idxkey;
@@ -516,7 +527,17 @@ systable_getnext(SysScanDesc sysscan)
 {
 	HeapTuple	htup = NULL;
 
-	if (sysscan->irel)
+	if (sysscan->enr)
+	{
+		/*
+		* This should only be used for read-only purposes. see comment in DeleteAttributeTuples()
+		*/
+		if (sysscan->enr_tuplist && sysscan->enr_tuplist_i < sysscan->enr_tuplist->length)
+		{
+			htup = lfirst(list_nth_cell(sysscan->enr_tuplist, sysscan->enr_tuplist_i++));
+		}
+	}
+	else if (sysscan->irel)
 	{
 		if (index_getnext_slot(sysscan->iscan, ForwardScanDirection, sysscan->slot))
 		{
@@ -576,6 +597,10 @@ systable_recheck_tuple(SysScanDesc sysscan, HeapTuple tup)
 	Snapshot	freshsnap;
 	bool		result;
 
+	/* objects inside ENR are per-session and the check below cannot handle ENR */
+	if (sysscan->enr)
+		return true;
+
 	Assert(tup == ExecFetchSlotHeapTuple(sysscan->slot, false, NULL));
 
 	freshsnap = GetCatalogSnapshot(RelationGetRelid(sysscan->heap_rel));
@@ -609,12 +634,19 @@ systable_endscan(SysScanDesc sysscan)
 		sysscan->slot = NULL;
 	}
 
-	if (sysscan->irel)
+	if (sysscan->enr_tuplist_flags & SYSSCAN_ENR_NEEDFREE)
+	{
+		Assert(sysscan->enr);
+		list_free(sysscan->enr_tuplist);
+		sysscan->enr_tuplist_flags &= ~SYSSCAN_ENR_NEEDFREE;
+	}
+
+	if (sysscan->irel && !sysscan->enr)
 	{
 		index_endscan(sysscan->iscan);
 		index_close(sysscan->irel, AccessShareLock);
 	}
-	else
+	else if (!sysscan->enr)
 		table_endscan(sysscan->scan);
 
 	if (sysscan->snapshot)
@@ -865,6 +897,11 @@ systable_inplace_update_begin(Relation relation,
 			return;
 		}
 
+		if (scan->enr)
+		{
+			break;
+		}
+
 		slot = scan->slot;
 		Assert(TTS_IS_BUFFERTUPLE(slot));
 		bslot = (BufferHeapTupleTableSlot *) slot;
@@ -908,8 +945,17 @@ systable_inplace_update_cancel(void *state)
 	Relation	relation = scan->heap_rel;
 	TupleTableSlot *slot = scan->slot;
 	BufferHeapTupleTableSlot *bslot = (BufferHeapTupleTableSlot *) slot;
-	HeapTuple	oldtup = bslot->base.tuple;
-	Buffer		buffer = bslot->buffer;
+	HeapTuple	oldtup;
+	Buffer		buffer;
+
+	if (scan->enr)
+	{
+		systable_endscan(scan);
+		return;
+	}
+
+	oldtup = bslot->base.tuple;
+	buffer = bslot->buffer;
 
 	heap_inplace_unlock(relation, oldtup, buffer);
 	systable_endscan(scan);

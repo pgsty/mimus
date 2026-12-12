@@ -43,6 +43,7 @@
 #include "optimizer/plancat.h"
 #include "optimizer/planmain.h"
 #include "parser/analyze.h"
+#include "parser/parser.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
 #include "parser/parse_func.h"
@@ -114,6 +115,9 @@ typedef struct
 	Var		   *case_var;
 } grouping_walker_ctx;
 
+insert_pltsql_function_defaults_hook_type insert_pltsql_function_defaults_hook = NULL;
+replace_pltsql_function_defaults_hook_type replace_pltsql_function_defaults_hook = NULL;
+
 static bool contain_agg_clause_walker(Node *node, void *context);
 static bool find_window_functions_walker(Node *node, WindowFuncLists *lists);
 static bool contain_subplans_walker(Node *node, void *context);
@@ -159,6 +163,8 @@ static Node *simplify_aggref(Aggref *aggref,
 							 eval_const_expressions_context *context);
 static List *reorder_function_arguments(List *args, int pronargs,
 										HeapTuple func_tuple);
+static List *replace_function_defaults(List *args, HeapTuple func_tuple, bool *need_replace);
+
 static List *add_function_defaults(List *args, int pronargs,
 								   HeapTuple func_tuple);
 static List *fetch_function_defaults(HeapTuple func_tuple);
@@ -2969,6 +2975,8 @@ eval_const_expressions_mutator(Node *node,
 				newexpr->inputcollid = expr->inputcollid;
 				newexpr->args = args;
 				newexpr->location = expr->location;
+				newexpr->parentOwnerId = expr->parentOwnerId;
+				newexpr->insideView = expr->insideView;
 				return (Node *) newexpr;
 			}
 		case T_Aggref:
@@ -2982,6 +2990,7 @@ eval_const_expressions_mutator(Node *node,
 				List	   *args = expr->args;
 				Expr	   *simple;
 				OpExpr	   *newexpr;
+				int32       result_typmod = -1;
 
 				/*
 				 * Need to get OID of underlying function.  Okay to scribble
@@ -2989,12 +2998,15 @@ eval_const_expressions_mutator(Node *node,
 				 */
 				set_opfuncid(expr);
 
+				if (exprTypmod_hook)
+					result_typmod = exprTypmod_hook(NULL, node);
+
 				/*
 				 * Code for op/func reduction is pretty bulky, so split it out
 				 * as a separate function.
 				 */
 				simple = simplify_function(expr->opfuncid,
-										   expr->opresulttype, -1,
+										   expr->opresulttype, result_typmod,
 										   expr->opcollid,
 										   expr->inputcollid,
 										   &args,
@@ -3046,6 +3058,7 @@ eval_const_expressions_mutator(Node *node,
 				bool		has_nullable_nonconst = false;
 				Expr	   *simple;
 				DistinctExpr *newexpr;
+				int32       result_typmod = -1;
 
 				/*
 				 * Reduce constants in the DistinctExpr's arguments.  We know
@@ -3108,12 +3121,15 @@ eval_const_expressions_mutator(Node *node,
 					set_opfuncid((OpExpr *) expr);	/* rely on struct
 													 * equivalence */
 
+					if (exprTypmod_hook)
+						result_typmod = exprTypmod_hook(NULL, node);
+
 					/*
 					 * Code for op/func reduction is pretty bulky, so split it
 					 * out as a separate function.
 					 */
 					simple = simplify_function(expr->opfuncid,
-											   expr->opresulttype, -1,
+											   expr->opresulttype, result_typmod,
 											   expr->opcollid,
 											   expr->inputcollid,
 											   &args,
@@ -3463,6 +3479,7 @@ eval_const_expressions_mutator(Node *node,
 				Oid			intypioparam;
 				Expr	   *simple;
 				CoerceViaIO *newexpr;
+				int32       result_typmod = -1;
 
 				/* Make a List so we can use simplify_function */
 				args = list_make1(expr->arg);
@@ -3513,8 +3530,11 @@ eval_const_expressions_mutator(Node *node,
 												false,
 												true));
 
+					if (exprTypmod_hook)
+						result_typmod = exprTypmod_hook(NULL, node);
+
 					simple = simplify_function(infunc,
-											   expr->resulttype, -1,
+											   expr->resulttype, result_typmod,
 											   expr->resultcollid,
 											   InvalidOid,
 											   &args,
@@ -3796,8 +3816,17 @@ eval_const_expressions_mutator(Node *node,
 				{
 					Node	   *e;
 
-					e = eval_const_expressions_mutator((Node *) lfirst(arg),
-													   context);
+					/*
+					 * T-SQL Coalesce is handled differently, constant expressions
+					 * are evaluated at runtime. Hence, skipping eval_const_expressions_mutator()
+					 * at this step.
+					 */
+					if (sql_dialect == SQL_DIALECT_TSQL && !coalesceexpr->tsql_is_null 
+						&& lfirst(arg) != NULL && ((Node *) lfirst(arg))->type == T_CoerceViaIO)
+						e = (Node *) lfirst(arg);
+					else
+						e = eval_const_expressions_mutator((Node *) lfirst(arg),
+													   		context);
 
 					/*
 					 * We can remove null constants from the list.  For a
@@ -3850,6 +3879,7 @@ eval_const_expressions_mutator(Node *node,
 				newcoalesce->coalescecollid = coalesceexpr->coalescecollid;
 				newcoalesce->args = newargs;
 				newcoalesce->location = coalesceexpr->location;
+				newcoalesce->tsql_is_null = coalesceexpr->tsql_is_null;
 				return (Node *) newcoalesce;
 			}
 		case T_SQLValueFunction:
@@ -5173,6 +5203,19 @@ expand_function_arguments(List *args, bool include_out_arguments,
 								   func_tuple);
 	}
 
+	/* Not add else here, for the reason to also replace the default keyword after add function defaults */
+	if (list_length(args) == pronargs && sql_dialect == SQL_DIALECT_TSQL)
+	{
+		bool need_replace = false;
+		args = replace_function_defaults(args, func_tuple, &need_replace);
+		if (need_replace)
+		{
+			recheck_cast_function_args(args, result_type,
+									proargtypes, pronargs,
+									func_tuple);
+		}
+	}
+
 	return args;
 }
 
@@ -5226,12 +5269,18 @@ reorder_function_arguments(List *args, int pronargs, HeapTuple func_tuple)
 	{
 		List	   *defaults = fetch_function_defaults(func_tuple);
 
-		i = pronargs - funcform->pronargdefaults;
-		foreach(lc, defaults)
+		if (is_pltsql_language_oid(funcform->prolang) &&
+			insert_pltsql_function_defaults_hook)
+			insert_pltsql_function_defaults_hook(func_tuple, defaults, argarray);
+		else
 		{
-			if (argarray[i] == NULL)
-				argarray[i] = (Node *) lfirst(lc);
-			i++;
+			i = pronargs - funcform->pronargdefaults;
+			foreach(lc, defaults)
+			{
+				if (argarray[i] == NULL)
+					argarray[i] = (Node *) lfirst(lc);
+				i++;
+			}
 		}
 	}
 
@@ -5244,6 +5293,49 @@ reorder_function_arguments(List *args, int pronargs, HeapTuple func_tuple)
 	}
 
 	return args;
+}
+
+/*
+ * replace_function_defaults: replace default keyword item with default values
+ */
+static List *
+replace_function_defaults(List *args, HeapTuple func_tuple, bool *need_replace)
+{
+	List	   *defaults;
+	ListCell   *lc;
+	List       *ret = NIL;
+	int			nargs = list_length(args);
+
+	*need_replace = false;
+	if (nargs == 0)
+		return args;
+
+	foreach(lc, args)
+	{
+		if (nodeTag((Node*)lfirst(lc)) == T_RelabelType)
+		{
+		 	if( nodeTag(((RelabelType*)lfirst(lc))->arg) == T_SetToDefault)
+				*need_replace = true;
+		}
+		else if (nodeTag((Node*)lfirst(lc)) == T_FuncExpr)
+		{
+		 	if(((FuncExpr*)lfirst(lc))->funcformat == COERCE_IMPLICIT_CAST &&
+				nodeTag(linitial(((FuncExpr*)lfirst(lc))->args)) == T_SetToDefault)
+				*need_replace = true;
+		}
+	}
+
+	if (!(*need_replace))
+		return args;
+
+	/* Get all the default expressions from the pg_proc tuple */
+	defaults = fetch_function_defaults(func_tuple);
+
+	if (replace_pltsql_function_defaults_hook)
+		ret = replace_pltsql_function_defaults_hook(func_tuple, defaults, args);
+	else return args;
+
+	return ret;
 }
 
 /*
@@ -5282,9 +5374,24 @@ fetch_function_defaults(HeapTuple func_tuple)
 	List	   *defaults;
 	Datum		proargdefaults;
 	char	   *str;
+	bool		isnull;
 
-	proargdefaults = SysCacheGetAttrNotNull(PROCOID, func_tuple,
-											Anum_pg_proc_proargdefaults);
+	/* The error cases here shouldn't happen, but check anyway */
+	proargdefaults = SysCacheGetAttr(PROCOID, func_tuple,
+									 Anum_pg_proc_proargdefaults,
+									 &isnull);
+	if (isnull)
+	{
+		/* This error msg is not expected in Tsql for 2 reasons
+		   1. Procedure call will throw a specific error msg later
+		   2. Func call even without defining default value, it 
+		    won't error out, it'll use NULL instead */
+		if (sql_dialect == SQL_DIALECT_TSQL)
+			return NIL;
+
+		elog(ERROR, "not enough default arguments");
+	}
+
 	str = TextDatumGetCString(proargdefaults);
 	defaults = castNode(List, stringToNode(str));
 	pfree(str);
@@ -5963,6 +6070,9 @@ evaluate_expr(Expr *expr, Oid result_type, int32 result_typmod,
 
 	/* Release all the junk we just created */
 	FreeExecutorState(estate);
+
+	if (adjust_numeric_result_hook)
+		const_val = adjust_numeric_result_hook(NULL, (Node *) expr, const_val, const_is_null, result_type, result_typmod);
 
 	/*
 	 * Make the constant result node.

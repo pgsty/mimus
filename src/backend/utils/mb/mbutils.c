@@ -278,7 +278,19 @@ SetClientEncoding(int encoding)
 	}
 
 	if (found)
+	{
+		/* Warm both converters before leaving the transaction. */
+		const char *space = " ";
+		char	   *res = pg_client_to_server(space, 1);
+
+		if (res != space)
+			pfree(res);
+		res = pg_server_to_client(space, 1);
+		if (res != space)
+			pfree(res);
+
 		return 0;				/* success */
+	}
 	else
 		return -1;				/* it's not cached, so fail */
 }

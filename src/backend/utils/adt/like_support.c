@@ -47,6 +47,7 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/supportnodes.h"
+#include "parser/parser.h"
 #include "utils/builtins.h"
 #include "utils/datum.h"
 #include "utils/lsyscache.h"
@@ -110,6 +111,11 @@ static Const *string_to_const(const char *str, Oid datatype);
 static Const *string_to_bytea_const(const char *str, size_t str_len);
 
 
+int pattern_fixed_prefix_wrapper(Const *patt,
+				int ptype,
+				Oid collation,
+				Const **prefix,
+				Selectivity *rest_selec);
 /*
  * Planner support functions for LIKE, regex, and related operators
  */
@@ -1023,18 +1029,25 @@ like_fixed_prefix(Const *patt_const, Const **prefix_const,
 		memcpy(patt, VARDATA_ANY(bstr), pattlen);
 		Assert(bstr == DatumGetPointer(patt_const->constvalue));
 	}
-
+	
 	match = palloc(pattlen + 1);
 	match_pos = 0;
 	for (pos = 0; pos < pattlen; pos++)
 	{
+		/* [ and ] are special characters in LIKE for TSQL */
+		if ((patt[pos] == '[' ||
+			patt[pos] == ']') && sql_dialect == SQL_DIALECT_TSQL)
+		{
+			break;
+		}
 		/* % and _ are wildcard characters in LIKE */
 		if (patt[pos] == '%' ||
 			patt[pos] == '_')
 			break;
 
 		/* Backslash escapes the next character */
-		if (patt[pos] == '\\')
+		/* Default escape '\\' is disabled in babelfish */
+		if (patt[pos] == '\\' && sql_dialect == SQL_DIALECT_PG)
 		{
 			pos++;
 			if (pos >= pattlen)
@@ -1115,6 +1128,13 @@ like_fixed_prefix_ci(Const *patt_const, Oid collation, Const **prefix_const,
 	wmatch = palloc((nbytes + 1) * sizeof(pg_wchar));
 	for (wpos = 0; wpos < wpattlen; wpos++)
 	{
+		/* [ and ] are special characters in LIKE for TSQL */
+		if ((wpatt[wpos] == '[' ||
+			wpatt[wpos] == ']') && sql_dialect == SQL_DIALECT_TSQL)
+		{
+			break;
+		}
+
 		/* % and _ are wildcard characters in LIKE */
 		if (wpatt[wpos] == '%' ||
 			wpatt[wpos] == '_')
@@ -1345,7 +1365,6 @@ prefix_selectivity(PlannerInfo *root, VariableStatData *vardata,
 											collation,
 											greaterstrcon->constvalue,
 											greaterstrcon->consttype);
-
 		/* ineq_histogram_selectivity worked before, it shouldn't fail now */
 		Assert(topsel >= 0.0);
 
@@ -1846,4 +1865,13 @@ string_to_bytea_const(const char *str, size_t str_len)
 	conval = PointerGetDatum(bstr);
 
 	return makeConst(BYTEAOID, -1, InvalidOid, -1, conval, false, false);
+}
+/* This is a helper to make pattern_fixed_prefix extern */
+int pattern_fixed_prefix_wrapper(Const *patt,
+				int ptype,
+				Oid collation,
+				Const **prefix,
+				Selectivity *rest_selec)
+{
+	return pattern_fixed_prefix(patt,ptype,collation,prefix,rest_selec);
 }

@@ -15,6 +15,7 @@
 
 #include "lib/ilist.h"
 #include "miscadmin.h"
+#include "libpq/libpq-be.h"
 
 /*
  * A struct representing an active postmaster child process.  This is used
@@ -71,6 +72,9 @@ extern PGDLLIMPORT bool remove_temp_files_after_crash;
 extern PGDLLIMPORT bool send_abort_for_crash;
 extern PGDLLIMPORT bool send_abort_for_kill;
 
+/* Global variables in pqcomm.c */
+extern bool	IsNonLibpqClient;
+
 #ifdef WIN32
 extern PGDLLIMPORT HANDLE PostmasterHandle;
 #else
@@ -93,6 +97,7 @@ extern PGDLLIMPORT bool LoadedSSL;
 pg_noreturn extern void PostmasterMain(int argc, char *argv[]);
 extern void ClosePostmasterPorts(bool am_syslogger);
 extern void InitProcessGlobals(void);
+pg_noreturn extern void ExitPostmaster(int status);
 
 extern int	MaxLivePostmasterChildren(void);
 
@@ -103,6 +108,7 @@ extern void pgwin32_register_deadchild_callback(HANDLE procHandle, DWORD procId)
 #endif
 
 /* defined in globals.c */
+extern BbfProtocolConfig default_protocol_config;
 extern PGDLLIMPORT struct ClientSocket *MyClientSocket;
 
 /* prototypes for functions in launch_backend.c */

@@ -39,9 +39,9 @@
 #include "catalog/pg_parameter_acl.h"
 #include "catalog/pg_type.h"
 #include "guc_internal.h"
+#include "libpq/libpq.h"
 #include "libpq/pqformat.h"
 #include "libpq/protocol.h"
-#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "parser/scansup.h"
 #include "postmaster/protocol_extension.h"
@@ -57,6 +57,12 @@
 #include "utils/memutils.h"
 #include "utils/mimus.h"
 #include "utils/timestamp.h"
+
+/*
+ * Hooks for function calls
+ */
+PGDLLIMPORT guc_push_old_value_hook_type guc_push_old_value_hook = NULL;
+PGDLLIMPORT validate_set_config_function_hook_type validate_set_config_function_hook = NULL;
 
 
 #define CONFIG_FILENAME "postgresql.conf"
@@ -90,6 +96,16 @@ char	   *GUC_check_errmsg_string;
 char	   *GUC_check_errdetail_string;
 char	   *GUC_check_errhint_string;
 
+/*
+ * OIDs are stored as uint32, so we will add INT_MIN to match the range.
+ */
+int			temp_oid_buffer_start;
+int			temp_oid_buffer_size;
+
+/*
+ * Control tsql temp table xact support for ROLLBACK.  
+ */
+bool		temp_table_xact_support;
 
 /*
  * Unit conversion tables.
@@ -719,6 +735,12 @@ string_field_used(struct config_generic *conf, char *strval)
 		strval == conf->_string.boot_val)
 		return true;
 	for (GucStack *stack = conf->stack; stack; stack = stack->prev)
+	{
+		if (strval == stack->prior.val.stringval ||
+			strval == stack->masked.val.stringval)
+			return true;
+	}
+	for (GucStack *stack = conf->session_stack; stack; stack = stack->prev)
 	{
 		if (strval == stack->prior.val.stringval ||
 			strval == stack->masked.val.stringval)
@@ -2050,6 +2072,12 @@ push_old_value(struct config_generic *gconf, GucAction action)
 {
 	GucStack   *stack;
 
+	if (guc_push_old_value_hook && strncmp(gconf->name, "babelfishpg_tsql", strlen("babelfishpg_tsql")) == 0)
+	{
+		guc_push_old_value_hook(gconf, action);
+		return;
+	}
+
 	/* If we're not inside a nest level, do nothing */
 	if (GUCNestLevel == 0)
 		return;
@@ -2558,34 +2586,8 @@ ReportGUCOption(struct config_generic *record)
 			if (MyProtocolExtension->report_param_status)
 				MyProtocolExtension->report_param_status(record->name, val);
 		}
-		else
-		{
-			StringInfoData msgbuf;
-			char	   *conv;
-
-			/*
-			 * Skip the report if the value cannot be converted to the client
-			 * encoding.
-			 */
-			conv = pg_server_to_client_noerror(val, strlen(val));
-			if (conv == NULL)
-				ereport(WARNING,
-						(errcode(ERRCODE_UNTRANSLATABLE_CHARACTER),
-						 errmsg("could not report value of parameter \"%s\" to the client",
-								record->name),
-						 errdetail("The value cannot be converted to client encoding \"%s\".",
-								   pg_get_client_encoding_name())));
-			else
-			{
-				pq_beginmessage(&msgbuf, PqMsg_ParameterStatus);
-				pq_sendstring(&msgbuf, record->name);
-				pq_sendbytes(&msgbuf, conv, strlen(conv) + 1);
-				pq_endmessage(&msgbuf);
-
-				if (conv != val)
-					pfree(conv);
-			}
-		}
+		else if (MyProcPort && MyProcPort->protocol_config->fn_report_param_status)
+			(MyProcPort->protocol_config->fn_report_param_status)(record->name, val);
 
 		/*
 		 * We need a long-lifespan copy.  If guc_strdup() fails due to OOM,
@@ -6902,4 +6904,28 @@ call_enum_check_hook(const struct config_generic *conf, int *newval, void **extr
 	}
 
 	return true;
+}
+
+void
+guc_set_extra_field(struct config_generic *gconf, void **field, void *newval)
+{
+	set_extra_field(gconf, field, newval);
+}
+
+void
+guc_set_string_field(struct config_generic *gconf, char **field, char *newval)
+{
+	set_string_field(gconf, field, newval);
+}
+
+void
+guc_set_stack_value(struct config_generic *gconf, config_var_value *val)
+{
+	set_stack_value(gconf,  val);
+}
+
+void
+babelfish_set_guc_source(struct config_generic *gconf, GucSource newsource)
+{
+	set_guc_source(gconf, newsource);
 }

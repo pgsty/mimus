@@ -56,6 +56,12 @@ typedef struct Node Node;
 struct NumericData;
 typedef struct NumericData *Numeric;
 
+/* Enum type for bigint aggregates for tsql dialect */
+typedef enum tsqlAggType {
+	TSQL_SUM,
+	TSQL_AVG
+} tsqlAggType;
+
 /*
  * fmgr interface macros
  */
@@ -103,6 +109,12 @@ extern int32 numeric_int4_safe(Numeric num, Node *escontext);
 extern int64 numeric_int8_safe(Numeric num, Node *escontext);
 extern int32 make_numeric_typmod_safe(int32 precision, int32 scale,
 									  Node *escontext);
+
+extern Datum bigint_poly_aggr_final(FunctionCallInfo fcinfo, tsqlAggType aggType);
+
+/* Hook interface to calculate exact numeric digits before generating numeric overflow error in TSQL */
+typedef bool (*detect_numeric_overflow_hook_type) (int weight, int dscale, int first_block, int numeric_base);
+extern PGDLLEXPORT detect_numeric_overflow_hook_type detect_numeric_overflow_hook;
 
 extern Numeric random_numeric(pg_prng_state *state,
 							  Numeric rmin, Numeric rmax);

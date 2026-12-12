@@ -13,6 +13,7 @@
 #include "postgres.h"
 
 #include "access/sysattr.h"
+#include "commands/copy.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_type.h"
 #include "libpq/pqformat.h"
@@ -783,6 +784,11 @@ logicalrep_write_tuple(StringInfo out, Relation rel, TupleTableSlot *slot,
 	{
 		Form_pg_attribute att = TupleDescAttr(desc, i);
 
+		/* Skip TSQL ROWVERSION/TIMESTAMP column if it exists */
+		if (is_tsql_rowversion_or_timestamp_datatype_hook &&
+			is_tsql_rowversion_or_timestamp_datatype_hook(TupleDescAttr(desc, i)->atttypid))
+			continue;
+
 		if (!logicalrep_should_publish_column(att, columns,
 											  include_gencols_type))
 			continue;
@@ -801,6 +807,11 @@ logicalrep_write_tuple(StringInfo out, Relation rel, TupleTableSlot *slot,
 		HeapTuple	typtup;
 		Form_pg_type typclass;
 		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		/* Skip TSQL ROWVERSION/TIMESTAMP column if it exists */
+		if (is_tsql_rowversion_or_timestamp_datatype_hook &&
+			is_tsql_rowversion_or_timestamp_datatype_hook(att->atttypid))
+			continue;
 
 		if (!logicalrep_should_publish_column(att, columns,
 											  include_gencols_type))
@@ -937,8 +948,13 @@ logicalrep_write_attrs(StringInfo out, Relation rel, Bitmapset *columns,
 	{
 		Form_pg_attribute att = TupleDescAttr(desc, i);
 
+		/* Skip TSQL ROWVERSION/TIMESTAMP column if it exists */
+		if (is_tsql_rowversion_or_timestamp_datatype_hook &&
+			is_tsql_rowversion_or_timestamp_datatype_hook(TupleDescAttr(desc, i)->atttypid))
+			continue;
+
 		if (!logicalrep_should_publish_column(att, columns,
-											  include_gencols_type))
+											include_gencols_type))
 			continue;
 
 		nliveatts++;
@@ -955,6 +971,11 @@ logicalrep_write_attrs(StringInfo out, Relation rel, Bitmapset *columns,
 	{
 		Form_pg_attribute att = TupleDescAttr(desc, i);
 		uint8		flags = 0;
+
+		/* Skip TSQL ROWVERSION/TIMESTAMP column if it exists */
+		if (is_tsql_rowversion_or_timestamp_datatype_hook &&
+			is_tsql_rowversion_or_timestamp_datatype_hook(att->atttypid))
+			continue;
 
 		if (!logicalrep_should_publish_column(att, columns,
 											  include_gencols_type))

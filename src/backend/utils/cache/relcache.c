@@ -74,6 +74,7 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
+#include "parser/parser.h"
 #include "pgstat.h"
 #include "rewrite/rewriteDefine.h"
 #include "rewrite/rowsecurity.h"
@@ -1219,7 +1220,8 @@ retry:
 			relation->rd_islocaltemp = false;
 			break;
 		case RELPERSISTENCE_TEMP:
-			if (isTempOrTempToastNamespace(relation->rd_rel->relnamespace))
+			if (isTempOrTempToastNamespace(relation->rd_rel->relnamespace)
+				|| get_ENR(currentQueryEnv, relp->relname.data, false))
 			{
 				relation->rd_backend = ProcNumberForTempRelations();
 				relation->rd_islocaltemp = true;
@@ -3830,6 +3832,7 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 	MultiXactId minmulti = InvalidMultiXactId;
 	TransactionId freezeXid = InvalidTransactionId;
 	RelFileLocator newrlocator;
+	bool		   is_enr = false;
 
 	if (!IsBinaryUpgrade)
 	{
@@ -3866,8 +3869,12 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 	 * Get a writable copy of the pg_class tuple for the given relation.
 	 */
 	pg_class = table_open(RelationRelationId, RowExclusiveLock);
-
-	tuple = SearchSysCacheLockedCopy1(RELOID,
+	is_enr = (sql_dialect == SQL_DIALECT_TSQL && get_ENR_withoid(currentQueryEnv, RelationGetRelid(relation), ENR_TSQL_TEMP, true));
+	if (is_enr)
+		tuple = SearchSysCacheCopy1(RELOID,
+									  ObjectIdGetDatum(RelationGetRelid(relation)));
+	else
+		tuple = SearchSysCacheLockedCopy1(RELOID,
 									  ObjectIdGetDatum(RelationGetRelid(relation)));
 	if (!HeapTupleIsValid(tuple))
 		elog(ERROR, "could not find tuple for relation %u",
@@ -3995,8 +4002,12 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 
 		CatalogTupleUpdate(pg_class, &otid, tuple);
 	}
-
-	UnlockTuple(pg_class, &otid, InplaceUpdateTupleLock);
+	/* 
+	 * ENR relations being backend-local are not locked 
+	 * and hence don't need to be unlocked 
+	 */
+	if (!is_enr)
+		UnlockTuple(pg_class, &otid, InplaceUpdateTupleLock);
 	heap_freetuple(tuple);
 
 	table_close(pg_class, RowExclusiveLock);
@@ -6142,8 +6153,9 @@ RelationGetIndexAttOptions(Relation relation, bool copy)
 int
 errtable(Relation rel)
 {
-	err_generic_string(PG_DIAG_SCHEMA_NAME,
-					   get_namespace_name(RelationGetNamespace(rel)));
+	if (get_namespace_name(RelationGetNamespace(rel)))
+		err_generic_string(PG_DIAG_SCHEMA_NAME,
+						   get_namespace_name(RelationGetNamespace(rel)));
 	err_generic_string(PG_DIAG_TABLE_NAME, RelationGetRelationName(rel));
 
 	return 0;					/* return value does not matter */

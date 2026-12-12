@@ -29,7 +29,11 @@
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 
+store_view_definition_hook_type store_view_definition_hook = NULL;
+
 static void checkViewColumns(TupleDesc newdesc, TupleDesc olddesc);
+
+inherit_view_constraints_from_table_hook_type inherit_view_constraints_from_table_hook = NULL;
 
 /*---------------------------------------------------------------------
  * DefineVirtualRelation
@@ -64,6 +68,9 @@ DefineVirtualRelation(RangeVar *relation, List *tlist, bool replace,
 											exprType((Node *) tle->expr),
 											exprTypmod((Node *) tle->expr),
 											exprCollation((Node *) tle->expr));
+
+			if (inherit_view_constraints_from_table_hook)
+				(*inherit_view_constraints_from_table_hook) (def, tle->resorigtbl, tle->resorigcol);
 
 			/*
 			 * It's possible that the column is of a collatable type but the
@@ -503,6 +510,9 @@ DefineView(ViewStmt *stmt, const char *queryString,
 	address = DefineVirtualRelation(view, viewParse->targetList,
 									stmt->replace, stmt->options, viewParse);
 
+	if (store_view_definition_hook && !(stmt->replace))
+			(*store_view_definition_hook)(queryString, address);
+
 	return address;
 }
 
@@ -516,4 +526,14 @@ StoreViewQuery(Oid viewOid, Query *viewParse, bool replace)
 	 * Now create the rules associated with the view.
 	 */
 	DefineViewRules(viewOid, viewParse, replace);
+}
+
+/*
+ * Wrapper function for DefineVirtualRelation used by Babelfish view repair
+ */
+ObjectAddress
+bbf_define_virtual_relation(RangeVar *relation, List *tlist, bool replace,
+							List *options, Query *viewParse)
+{
+    return DefineVirtualRelation(relation, tlist, replace, options, viewParse);
 }

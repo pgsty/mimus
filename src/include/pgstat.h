@@ -13,6 +13,7 @@
 
 #include "datatype/timestamp.h"
 #include "portability/instr_time.h"
+#include "storage/proc.h"
 #include "postmaster/pgarch.h"	/* for MAX_XFN_CHARS */
 #include "replication/conflict.h"
 #include "storage/locktag.h"
@@ -678,6 +679,8 @@ extern void pgstat_drop_function(Oid proid);
 struct FunctionCallInfoBaseData;
 extern void pgstat_init_function_usage(struct FunctionCallInfoBaseData *fcinfo,
 									   PgStat_FunctionCallUsage *fcu);
+extern void pgstat_init_function_usage_wrapper(struct FunctionCallInfoBaseData *fcinfo,
+									   PgStat_FunctionCallUsage *fcusageptr, char *proname);
 extern void pgstat_end_function_usage(PgStat_FunctionCallUsage *fcu,
 									  bool finalize);
 
@@ -756,6 +759,8 @@ extern void pgstat_count_heap_update(Relation rel, bool hot, bool newpage);
 extern void pgstat_count_heap_delete(Relation rel);
 extern void pgstat_count_truncate(Relation rel);
 extern void pgstat_update_heap_dead_tuples(Relation rel, int delta);
+
+extern void Cleanup_xact_PgStat(void);
 
 extern void pgstat_twophase_postcommit(FullTransactionId fxid, uint16 info,
 									   void *recdata, uint32 len);
@@ -878,5 +883,36 @@ extern PGDLLIMPORT PgStat_Counter pgStatTransactionIdleTime;
 
 /* updated by the traffic cop and in errfinish() */
 extern PGDLLIMPORT SessionEndType pgStatSessionEndCause;
+
+
+/*
+ * Variables in pgstat_wal.c
+ */
+
+/*
+ * Support functions for allowing call hooks for support stats from
+ * different protocols, and planning.
+ */
+extern void pg_stat_write_backend_details_NoAlloc(int outfile, PgBackendStatus *);
+extern void write_structdef_file(void);
+
+typedef void (*pre_function_call_hook_type) (const char *funcName);
+extern PGDLLEXPORT pre_function_call_hook_type pre_function_call_hook;
+
+typedef void (*invalidate_stat_table_hook_type) (void);
+extern PGDLLEXPORT invalidate_stat_table_hook_type invalidate_stat_table_hook;
+
+typedef bool (*tsql_has_pgstat_permissions_hook_type) (Oid role);
+extern PGDLLEXPORT tsql_has_pgstat_permissions_hook_type tsql_has_pgstat_permissions_hook;
+
+typedef void (*pgstat_function_wrapper_hook_type)(FunctionCallInfo, PgStat_FunctionCallUsage *, char *);
+extern PGDLLEXPORT pgstat_function_wrapper_hook_type pgstat_function_wrapper_hook;
+
+typedef void (*pltsql_pgstat_end_function_usage_hook_type) (FunctionCallInfo fcinfo, 
+															PgStat_FunctionCallUsage *fcu,
+															char prokind, bool finalize);
+extern PGDLLEXPORT pltsql_pgstat_end_function_usage_hook_type pltsql_pgstat_end_function_usage_hook;
+
+extern bool lookup_pgstat_entry_in_cache(PgStat_Kind kind, Oid dboid, Oid objoid);
 
 #endif							/* PGSTAT_H */

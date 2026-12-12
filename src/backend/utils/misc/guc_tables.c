@@ -49,6 +49,7 @@
 #include "commands/event_trigger.h"
 #include "commands/tablespace.h"
 #include "commands/trigger.h"
+#include "commands/typecmds.h"
 #include "commands/user.h"
 #include "commands/vacuum.h"
 #include "common/file_utils.h"
@@ -485,6 +486,13 @@ static const struct config_enum_entry default_toast_compression_options[] = {
 #ifdef  USE_LZ4
 	{"lz4", TOAST_LZ4_COMPRESSION, false},
 #endif
+	{NULL, 0, false}
+};
+
+static const struct config_enum_entry sql_dialect_options[] = {
+	{"postgres", SQL_DIALECT_PG, false},
+	{"tsql", SQL_DIALECT_TSQL, false},
+	{"pg", SQL_DIALECT_PG, true},
 	{NULL, 0, false}
 };
 

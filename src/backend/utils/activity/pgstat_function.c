@@ -16,11 +16,14 @@
  */
 
 #include "postgres.h"
-
+#include "pgstat.h"
+#include "access/htup_details.h"
+#include "catalog/pg_proc.h"
 #include "fmgr.h"
 #include "utils/inval.h"
 #include "utils/pgstat_internal.h"
 #include "utils/syscache.h"
+#include "access/xact.h"
 
 
 /* ----------
@@ -37,6 +40,8 @@ int			pgstat_track_functions = TRACK_FUNC_OFF;
  */
 static instr_time total_func_time;
 
+pre_function_call_hook_type pre_function_call_hook = NULL;
+pltsql_pgstat_end_function_usage_hook_type pltsql_pgstat_end_function_usage_hook = NULL;
 
 /*
  * Ensure that stats are dropped if transaction aborts.

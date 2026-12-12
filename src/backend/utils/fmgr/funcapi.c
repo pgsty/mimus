@@ -21,6 +21,8 @@
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
+#include "parser/parser.h"		/* SQL_DIALECT_TSQL */
+#include "parser/scansup.h"		/* truncate_identifier */
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
@@ -55,6 +57,7 @@ static bool resolve_polymorphic_tupdesc(TupleDesc tupdesc,
 										Node *call_expr);
 static TypeFuncClass get_type_func_class(Oid typid, Oid *base_typeid);
 
+modify_RangeTblFunction_tupdesc_hook_type modify_RangeTblFunction_tupdesc_hook = NULL;
 
 /*
  * InitMaterializedSRF
@@ -452,6 +455,10 @@ internal_get_result_type(Oid funcid,
 
 	/* Check for OUT parameters defining a RECORD result */
 	tupdesc = build_function_result_tupdesc_t(tp);
+
+	if (modify_RangeTblFunction_tupdesc_hook)
+		(*modify_RangeTblFunction_tupdesc_hook)(NameStr(procform->proname), call_expr, &tupdesc);
+
 	if (tupdesc)
 	{
 		/*
@@ -1839,6 +1846,14 @@ build_function_result_tupdesc_d(char prokind,
 			/* Parameter is not named, so gin up a column name */
 			pname = psprintf("column%d", numoutargs + 1);
 		}
+
+		/*
+		 * TupleDescInitEntry below clips this to a plain NAMEDATALEN-1
+		 * prefix, so apply the scanner's MD5-truncation here to keep
+		 * name-based lookups consistent.
+		 */
+		if (sql_dialect == SQL_DIALECT_TSQL && strlen(pname) >= NAMEDATALEN)
+			truncate_identifier(pname, strlen(pname), false);
 		outargnames[numoutargs] = pname;
 		numoutargs++;
 	}

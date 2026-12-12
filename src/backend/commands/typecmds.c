@@ -60,6 +60,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "optimizer/optimizer.h"
+#include "parser/parser.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
 #include "parser/parse_expr.h"
@@ -74,6 +75,10 @@
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
+
+bool enable_domain_typmod = false;
+
+define_type_default_collation_hook_type define_type_default_collation_hook = NULL;
 
 /* result structure for get_rels_with_domain() */
 typedef struct
@@ -456,8 +461,16 @@ DefineType(ParseState *pstate, List *names, List *parameters)
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg("storage \"%s\" not recognized", a)));
 	}
+
 	if (collatableEl)
 		collation = defGetBoolean(collatableEl) ? DEFAULT_COLLATION_OID : InvalidOid;
+
+	/*
+	 * For Babelfish, we are creating new types during create extension time under sys schema,
+	 * We want these data types being created under sys schema to have the correct default tsql collation.
+	 */
+	if (collatableEl && defGetBoolean(collatableEl) && define_type_default_collation_hook)
+		collation = (*define_type_default_collation_hook)(typeNamespace);
 
 	/*
 	 * make sure we have our required definitions
@@ -668,7 +681,8 @@ RemoveTypeById(Oid typeOid)
 	if (!HeapTupleIsValid(tup))
 		elog(ERROR, "cache lookup failed for type %u", typeOid);
 
-	CatalogTupleDelete(relation, &tup->t_self);
+	if (!ENRDropTuple(relation, tup))
+		CatalogTupleDelete(relation, &tup->t_self);
 
 	/*
 	 * If it is an enum, delete the pg_enum entries too; we don't bother with
@@ -709,6 +723,8 @@ DefineDomain(ParseState *pstate, CreateDomainStmt *stmt)
 	Oid			receiveProcedure;
 	Oid			sendProcedure;
 	Oid			analyzeProcedure;
+	Oid			typmodinOid = InvalidOid;
+	Oid			typmodoutOid = InvalidOid;
 	bool		byValue;
 	char		category;
 	char		delimiter;
@@ -773,6 +789,8 @@ DefineDomain(ParseState *pstate, CreateDomainStmt *stmt)
 	typeTup = typenameType(pstate, stmt->typeName, &basetypeMod);
 	baseType = (Form_pg_type) GETSTRUCT(typeTup);
 	basetypeoid = baseType->oid;
+	if (sql_dialect == SQL_DIALECT_TSQL && check_or_set_default_typmod_hook)
+		(*check_or_set_default_typmod_hook)(stmt->typeName, &basetypeMod, false);
 
 	/*
 	 * Base type must be a plain base type, a composite type, another domain,
@@ -847,6 +865,13 @@ DefineDomain(ParseState *pstate, CreateDomainStmt *stmt)
 	sendProcedure = baseType->typsend;
 
 	/* Domains never accept typmods, so no typmodin/typmodout needed */
+
+	/* Only allow typmods if GUC is set, used by babelfishpg_tsql extension */
+	if (enable_domain_typmod)
+	{
+		typmodinOid = baseType->typmodin;
+		typmodoutOid = baseType->typmodout;
+	}
 
 	/* Analysis function */
 	analyzeProcedure = baseType->typanalyze;
@@ -1086,8 +1111,8 @@ DefineDomain(ParseState *pstate, CreateDomainStmt *stmt)
 				   outputProcedure, /* output procedure */
 				   receiveProcedure,	/* receive procedure */
 				   sendProcedure,	/* send procedure */
-				   InvalidOid,	/* typmodin procedure - none */
-				   InvalidOid,	/* typmodout procedure - none */
+				   typmodinOid,	/* typmodin procedure */
+				   typmodoutOid,	/* typmodout procedure */
 				   analyzeProcedure,	/* analyze procedure */
 				   InvalidOid,	/* subscript procedure - none */
 				   InvalidOid,	/* no array element type */
@@ -1127,8 +1152,8 @@ DefineDomain(ParseState *pstate, CreateDomainStmt *stmt)
 			   F_ARRAY_OUT,		/* output procedure */
 			   F_ARRAY_RECV,	/* receive procedure */
 			   F_ARRAY_SEND,	/* send procedure */
-			   InvalidOid,		/* typmodin procedure - none */
-			   InvalidOid,		/* typmodout procedure - none */
+			   typmodinOid,		/* typmodin procedure */
+			   typmodoutOid,		/* typmodout procedure */
 			   F_ARRAY_TYPANALYZE,	/* analyze procedure */
 			   F_ARRAY_SUBSCRIPT_HANDLER,	/* array subscript procedure */
 			   address.objectId,	/* element type ID */
@@ -3853,7 +3878,8 @@ RenameType(RenameStmt *stmt)
 	typTup = (Form_pg_type) GETSTRUCT(tup);
 
 	/* check permissions on type */
-	if (!object_ownercheck(TypeRelationId, typeOid, GetUserId()))
+	if (!object_ownercheck(TypeRelationId, typeOid, GetUserId()) &&
+		!IS_BBF_DB_DDLADMIN(typTup->typnamespace))
 		aclcheck_error_type(ACLCHECK_NOT_OWNER, typeOid);
 
 	/* ALTER DOMAIN used on a non-domain? */

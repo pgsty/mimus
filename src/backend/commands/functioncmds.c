@@ -49,6 +49,9 @@
 #include "commands/defrem.h"
 #include "commands/extension.h"
 #include "commands/proclang.h"
+#include "commands/trigger.h"
+#include "commands/tablecmds.h"
+#include "executor/execExpr.h"
 #include "executor/executor.h"
 #include "executor/functions.h"
 #include "funcapi.h"
@@ -56,6 +59,7 @@
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/analyze.h"
+#include "parser/parser.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
 #include "parser/parse_expr.h"
@@ -72,6 +76,9 @@
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
+
+check_lang_as_clause_hook_type check_lang_as_clause_hook = NULL;
+write_stored_proc_probin_hook_type write_stored_proc_probin_hook = NULL;
 
 /*
  *	 Examine the RETURNS clause of the CREATE FUNCTION statement
@@ -423,7 +430,7 @@ interpret_function_parameter_list(ParseState *pstate,
 
 		if (fp->defexpr)
 		{
-			Node	   *def;
+			Node *def;
 
 			if (!isinput)
 				ereport(ERROR,
@@ -432,7 +439,8 @@ interpret_function_parameter_list(ParseState *pstate,
 						 parser_errposition(pstate, fp->location)));
 
 			def = transformExpr(pstate, fp->defexpr,
-								EXPR_KIND_FUNCTION_DEFAULT);
+					    EXPR_KIND_FUNCTION_DEFAULT);
+								
 			def = coerce_to_specific_type(pstate, def, toid, "DEFAULT");
 			assign_expr_collations(pstate, def);
 
@@ -466,7 +474,7 @@ interpret_function_parameter_list(ParseState *pstate,
 		}
 		else
 		{
-			if (isinput && have_defaults)
+			if (isinput && have_defaults && !is_pltsql_language_oid(languageOid))
 				ereport(ERROR,
 						(errcode(ERRCODE_INVALID_FUNCTION_DEFINITION),
 						 errmsg("input parameters after one with a default value must also have defaults"),
@@ -477,7 +485,7 @@ interpret_function_parameter_list(ParseState *pstate,
 			 * with a default, because the same sort of confusion arises in a
 			 * CALL statement.
 			 */
-			if (objtype == OBJECT_PROCEDURE && have_defaults)
+			if (objtype == OBJECT_PROCEDURE && have_defaults && !is_pltsql_language_oid(languageOid))
 				ereport(ERROR,
 						(errcode(ERRCODE_INVALID_FUNCTION_DEFINITION),
 						 errmsg("procedure OUT parameters cannot appear after one with a default value"),
@@ -806,6 +814,32 @@ compute_function_attributes(ParseState *pstate,
 						 parser_errposition(pstate, defel->location)));
 			windowfunc_item = defel;
 		}
+		else if (strcmp(defel->defname, "trigStmt") == 0)
+		{
+			/*
+			 * trigStmt is an implicit option in tsql dialect, we use this
+			 * mechanism to create tsql style function and trigger in one
+			 * statement.
+			 */
+			continue;
+		}
+		else if (strcmp(defel->defname, "tbltypStmt") == 0)
+		{
+			/*
+			 * tbltypStmt an implicit option in tsql dialect, that is already
+			 * handled in ProcessUtilitySlow(). So, here we just skip it without
+			 * throwing error.
+			 */
+			continue;
+		}
+		else if (strcmp(defel->defname, "recompile") == 0)
+		{
+			/*
+			 * RECOMPILE is an option in tsql dialect, this is recorded
+			 * in the catalogs. Here we just skip it without throwing error.
+			 */
+			continue;
+		}
 		else if (compute_common_attribute(pstate,
 										  is_procedure,
 										  defel,
@@ -901,6 +935,11 @@ interpret_AS_clause(Oid languageOid, const char *languageName,
 				 errmsg("inline SQL function body only valid for language SQL")));
 
 	*sql_body_out = NULL;
+
+	/* Allow extension language to process the clause itself. */
+	if (check_lang_as_clause_hook && 
+			(*check_lang_as_clause_hook)(languageName, as, prosrc_str_p, probin_str_p))
+		return;
 
 	if (languageOid == ClanguageId)
 	{
@@ -1078,6 +1117,7 @@ CreateFunction(ParseState *pstate, CreateFunctionStmt *stmt)
 	Form_pg_language languageStruct;
 	List	   *as_clause;
 	char		parallel;
+	ObjectAddress objAddr;
 
 	/* Convert list of names to a name and namespace */
 	namespaceId = QualifiedNameGetCreationNamespace(stmt->funcname,
@@ -1257,6 +1297,10 @@ CreateFunction(ParseState *pstate, CreateFunctionStmt *stmt)
 						&prosrc_str, &probin_str, &prosqlbody,
 						pstate->p_sourcetext);
 
+	if (write_stored_proc_probin_hook)
+	{
+		(*write_stored_proc_probin_hook)(stmt, languageOid, &probin_str);
+	}
 	/*
 	 * Set default values for COST and ROWS depending on other parameters;
 	 * reject ROWS if it's not returnsSet.  NB: pg_dump knows these default
@@ -1287,7 +1331,7 @@ CreateFunction(ParseState *pstate, CreateFunctionStmt *stmt)
 	 * And now that we have all the parameters, and know we're permitted to do
 	 * so, go ahead and create the function.
 	 */
-	return ProcedureCreate(funcname,
+	objAddr = ProcedureCreate(funcname,
 						   namespaceId,
 						   stmt->replace,
 						   returnsSet,
@@ -1315,6 +1359,8 @@ CreateFunction(ParseState *pstate, CreateFunctionStmt *stmt)
 						   prosupport,
 						   procost,
 						   prorows);
+
+	return objAddr;
 }
 
 /*
@@ -2239,7 +2285,10 @@ ExecuteCallStmt(CallStmt *stmt, ParamListInfo params, bool atomic, DestReceiver 
 	Assert(fexpr);
 	Assert(IsA(fexpr, FuncExpr));
 
-	aclresult = object_aclcheck(ProcedureRelationId, fexpr->funcid, GetUserId(), ACL_EXECUTE);
+	if (ExecFuncProc_AclCheck_hook)
+		aclresult = ExecFuncProc_AclCheck_hook(fexpr->funcid, (Expr *)fexpr);
+	else
+		aclresult = object_aclcheck(ProcedureRelationId, fexpr->funcid, GetUserId(), ACL_EXECUTE);
 	if (aclresult != ACLCHECK_OK)
 		aclcheck_error(aclresult, OBJECT_PROCEDURE, get_func_name(fexpr->funcid));
 
@@ -2330,7 +2379,14 @@ ExecuteCallStmt(CallStmt *stmt, ParamListInfo params, bool atomic, DestReceiver 
 	/* Here we actually call the procedure */
 	pgstat_init_function_usage(fcinfo, &fcusage);
 	retval = FunctionCallInvoke(fcinfo);
-	pgstat_end_function_usage(&fcusage, true);
+	if (pltsql_pgstat_end_function_usage_hook)
+	{
+		(*pltsql_pgstat_end_function_usage_hook)(fcinfo,  &fcusage, PROKIND_FUNCTION, true);
+	}
+	else
+	{
+		pgstat_end_function_usage(&fcusage, true);
+	}
 
 	/* Handle the procedure's outputs */
 	if (fexpr->funcresulttype == VOIDOID)

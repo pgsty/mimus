@@ -41,6 +41,7 @@
 #include "nodes/bitmapset.h"
 #include "nodes/makefuncs.h"
 #include "optimizer/optimizer.h"
+#include "parser/parser.h"      /* only needed for GUC variables */
 #include "parser/parse_clause.h"
 #include "parser/parse_collate.h"
 #include "parser/parse_func.h"
@@ -69,6 +70,7 @@ int			SessionReplicationRole = SESSION_REPLICATION_ROLE_ORIGIN;
 
 /* How many levels deep into trigger execution are we? */
 static int	MyTriggerDepth = 0;
+List *triggerInvocationSequence = NIL; /* List to store all oids for triggers called*/
 
 /* Local function prototypes */
 static void renametrig_internal(Relation tgrel, Relation targetrel,
@@ -97,6 +99,12 @@ static HeapTuple ExecCallTriggerFunc(TriggerData *trigdata,
 									 FmgrInfo *finfo,
 									 TriggerInstrumentation *instr,
 									 MemoryContext per_tuple_context);
+static void InsteadofTriggerSaveEvent(EState *estate, ResultRelInfo *relinfo,
+								  int event, bool row_trigger,
+								  TupleTableSlot *oldtup, TupleTableSlot *newtup,
+								  Bitmapset *modifiedCols,
+								  TransitionCaptureState *transition_capture);
+
 static void AfterTriggerSaveEvent(EState *estate, ResultRelInfo *relinfo,
 								  ResultRelInfo *src_partinfo,
 								  ResultRelInfo *dst_partinfo,
@@ -109,6 +117,23 @@ static void AfterTriggerEnlargeQueryState(void);
 static bool before_stmt_triggers_fired(Oid relid, CmdType cmdType);
 static HeapTuple check_modified_virtual_generated(TupleDesc tupdesc, HeapTuple tuple);
 
+static IOTState instead_stmt_triggers_fired(Oid relid, CmdType cmdType);
+static void set_iot_state(Oid relid, CmdType cmdType, IOTState newState);
+
+/* 
+* In babelfish triggers, the procedural code is part of the CREATE TRIGGER
+* statement, instead of being in a separate function. Therefore we termed these
+* triggers as composite triggers, as they handle the procedural code and trigger
+* creation in the same statement.
+*/
+static bool IsCompositeTriggerActive(void);
+static void AddCompositeTriggerLevelData(void);
+static bool IsCompositeTrigger(Oid fn_oid, List *fn_name);
+static void cancel_prior_composite_stmt_triggers(Oid relid, int tgevent);
+
+static bool FreeTriggerTable(int query_depth);
+
+check_pltsql_support_tsql_transactions_hook_type check_pltsql_support_tsql_transactions_hook = NULL;
 
 /*
  * Create a trigger.  Returns the address of the created trigger.
@@ -196,6 +221,8 @@ CreateTriggerFiringOn(const CreateTrigStmt *stmt, const char *queryString,
 	Relation	rel;
 	AclResult	aclresult;
 	Relation	tgrel;
+	SysScanDesc tgscan_desc;
+	ScanKeyData key;
 	Relation	pgrel;
 	HeapTuple	tuple = NULL;
 	Oid			funcrettype;
@@ -212,6 +239,11 @@ CreateTriggerFiringOn(const CreateTrigStmt *stmt, const char *queryString,
 	Oid			existing_constraint_oid = InvalidOid;
 	bool		existing_isInternal = false;
 	bool		existing_isClone = false;
+	bool		is_composite_trigger = false;
+	char		*pg_trigger_schema_name;
+	char		*newtrigger_schema_name;
+
+	is_composite_trigger = IsCompositeTrigger(funcoid, stmt->funcname);
 
 	if (OidIsValid(relOid))
 		rel = table_open(relOid, ShareRowExclusiveLock);
@@ -225,7 +257,9 @@ CreateTriggerFiringOn(const CreateTrigStmt *stmt, const char *queryString,
 	if (rel->rd_rel->relkind == RELKIND_RELATION)
 	{
 		/* Tables can't have INSTEAD OF triggers */
-		if (stmt->timing != TRIGGER_TYPE_BEFORE &&
+		/* BABELFISH: Support Instead of triggers, lift restriction for TSQL */
+		if (!is_composite_trigger &&
+			stmt->timing != TRIGGER_TYPE_BEFORE &&
 			stmt->timing != TRIGGER_TYPE_AFTER)
 			ereport(ERROR,
 					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
@@ -236,7 +270,9 @@ CreateTriggerFiringOn(const CreateTrigStmt *stmt, const char *queryString,
 	else if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 	{
 		/* Partitioned tables can't have INSTEAD OF triggers */
-		if (stmt->timing != TRIGGER_TYPE_BEFORE &&
+		/* BABELFISH: Support Instead of triggers, lift restriction for TSQL */
+		if (!is_composite_trigger &&
+			stmt->timing != TRIGGER_TYPE_BEFORE &&
 			stmt->timing != TRIGGER_TYPE_AFTER)
 			ereport(ERROR,
 					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
@@ -347,7 +383,7 @@ CreateTriggerFiringOn(const CreateTrigStmt *stmt, const char *queryString,
 	{
 		aclresult = pg_class_aclcheck(RelationGetRelid(rel), GetUserId(),
 									  ACL_TRIGGER);
-		if (aclresult != ACLCHECK_OK)
+		if (aclresult != ACLCHECK_OK && !IS_BBF_DB_DDLADMIN(RelationGetNamespace(rel)))
 			aclcheck_error(aclresult, get_relkind_objtype(rel->rd_rel->relkind),
 						   RelationGetRelationName(rel));
 
@@ -389,10 +425,14 @@ CreateTriggerFiringOn(const CreateTrigStmt *stmt, const char *queryString,
 	/* INSTEAD triggers must be row-level, and can't have WHEN or columns */
 	if (TRIGGER_FOR_INSTEAD(tgtype))
 	{
-		if (!TRIGGER_FOR_ROW(tgtype))
+		if (!is_composite_trigger && !TRIGGER_FOR_ROW(tgtype))
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("INSTEAD OF triggers must be FOR EACH ROW")));
+					errmsg("INSTEAD OF triggers must be FOR EACH ROW")));
+		if (is_composite_trigger && TRIGGER_FOR_ROW(tgtype))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					errmsg("INSTEAD OF triggers not supported for FOR EACH ROW with TSQL dialect")));
 		if (stmt->whenClause)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -445,7 +485,7 @@ CreateTriggerFiringOn(const CreateTrigStmt *stmt, const char *queryString,
 								RelationGetRelationName(rel)),
 						 errdetail("Triggers on foreign tables cannot have transition tables.")));
 
-			if (rel->rd_rel->relkind == RELKIND_VIEW)
+			if (rel->rd_rel->relkind == RELKIND_VIEW && sql_dialect != SQL_DIALECT_TSQL)
 				ereport(ERROR,
 						(errcode(ERRCODE_WRONG_OBJECT_TYPE),
 						 errmsg("\"%s\" is a view",
@@ -473,7 +513,7 @@ CreateTriggerFiringOn(const CreateTrigStmt *stmt, const char *queryString,
 							 errmsg("ROW triggers with transition tables are not supported on inheritance children")));
 			}
 
-			if (stmt->timing != TRIGGER_TYPE_AFTER)
+			if (!is_composite_trigger && stmt->timing != TRIGGER_TYPE_AFTER)
 				ereport(ERROR,
 						(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
 						 errmsg("transition table name can only be specified for an AFTER trigger")));
@@ -492,10 +532,15 @@ CreateTriggerFiringOn(const CreateTrigStmt *stmt, const char *queryString,
 			 * it's not yet clear what INSERT OR UPDATE trigger should see.
 			 * This restriction could be lifted if we can decide on the right
 			 * semantics in a later release.
+			 * 
+			 * We shall allow TSQL to create multi-event triggers with 
+			 * transition tables , since TSQL doesn’t support PG’s insert on conflict,
+			 * Babelfish doesn’t support MERGE statement yet
 			 */
-			if (((TRIGGER_FOR_INSERT(tgtype) ? 1 : 0) +
+			if ((((TRIGGER_FOR_INSERT(tgtype) ? 1 : 0) +
 				 (TRIGGER_FOR_UPDATE(tgtype) ? 1 : 0) +
-				 (TRIGGER_FOR_DELETE(tgtype) ? 1 : 0)) != 1)
+				 (TRIGGER_FOR_DELETE(tgtype) ? 1 : 0)) != 1) 
+				 && !is_composite_trigger)
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("transition tables cannot be specified for triggers with more than one event")));
@@ -522,8 +567,16 @@ CreateTriggerFiringOn(const CreateTrigStmt *stmt, const char *queryString,
 
 			if (tt->isNew)
 			{
-				if (!(TRIGGER_FOR_INSERT(tgtype) ||
-					  TRIGGER_FOR_UPDATE(tgtype)))
+				if (is_composite_trigger){
+					if (!(TRIGGER_FOR_DELETE(tgtype) ||
+						TRIGGER_FOR_UPDATE(tgtype) ||
+						TRIGGER_FOR_INSERT(tgtype)))
+						ereport(ERROR,
+								(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+								 errmsg("OLD TABLE can only be specified for a INSERT or DELETE or UPDATE trigger")));
+				}
+				else if (!(TRIGGER_FOR_INSERT(tgtype) ||
+					TRIGGER_FOR_UPDATE(tgtype)))
 					ereport(ERROR,
 							(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
 							 errmsg("NEW TABLE can only be specified for an INSERT or UPDATE trigger")));
@@ -537,11 +590,18 @@ CreateTriggerFiringOn(const CreateTrigStmt *stmt, const char *queryString,
 			}
 			else
 			{
-				if (!(TRIGGER_FOR_DELETE(tgtype) ||
-					  TRIGGER_FOR_UPDATE(tgtype)))
-					ereport(ERROR,
+				if (!is_composite_trigger) {
+					if (!(TRIGGER_FOR_DELETE(tgtype) ||
+						TRIGGER_FOR_UPDATE(tgtype)))
+						ereport(ERROR,
 							(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
 							 errmsg("OLD TABLE can only be specified for a DELETE or UPDATE trigger")));
+				} else if (!(TRIGGER_FOR_DELETE(tgtype) ||
+						TRIGGER_FOR_UPDATE(tgtype) ||
+						TRIGGER_FOR_INSERT(tgtype)))
+						ereport(ERROR,
+								(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+								 errmsg("OLD TABLE can only be specified for a INSERT or DELETE or UPDATE trigger")));
 
 				if (oldtablename != NULL)
 					ereport(ERROR,
@@ -699,7 +759,7 @@ CreateTriggerFiringOn(const CreateTrigStmt *stmt, const char *queryString,
 	if (!isInternal)
 	{
 		aclresult = object_aclcheck(ProcedureRelationId, funcoid, GetUserId(), ACL_EXECUTE);
-		if (aclresult != ACLCHECK_OK)
+		if (aclresult != ACLCHECK_OK && !IS_BBF_DB_DDLADMIN(get_func_namespace(funcoid)))
 			aclcheck_error(aclresult, OBJECT_FUNCTION,
 						   NameListToString(stmt->funcname));
 	}
@@ -862,6 +922,72 @@ CreateTriggerFiringOn(const CreateTrigStmt *stmt, const char *queryString,
 	{
 		/* user-defined trigger; use the specified trigger name as-is */
 		trigname = stmt->trigname;
+	}
+
+	if (!isInternal)
+	{
+		/*
+		* If we are in tsql dialect, we need to ensure that trigger names are
+		* unique throughout the database. In PG, unique triggers are enforced on
+		* a table, and therefore the table name is required to drop a trigger.
+		* Tsql allows dropping a trigger without the table name, and we need to
+		* enforce unique trigger names in order to do the same.
+		* TODO: This can be done using a new hook. 
+		*/
+		if(is_composite_trigger)
+		{
+			ScanKeyInit(&key,
+						Anum_pg_trigger_tgname,
+						BTEqualStrategyNumber, F_NAMEEQ,
+						CStringGetDatum(trigname));
+			tgscan_desc = systable_beginscan(tgrel, TriggerRelidNameIndexId, false,
+										NULL, 1, &key);
+			while (HeapTupleIsValid(tuple = systable_getnext(tgscan_desc)))
+			{
+				Form_pg_trigger pg_trigger = (Form_pg_trigger) GETSTRUCT(tuple);
+				pg_trigger_schema_name = get_namespace_name(get_rel_namespace(pg_trigger->tgrelid));
+				newtrigger_schema_name = get_namespace_name(get_rel_namespace(RelationGetRelid(rel)));
+				
+				if (namestrcmp(&(pg_trigger->tgname), trigname) == 0
+							&& strcasecmp(newtrigger_schema_name, pg_trigger_schema_name) == 0)
+					ereport(ERROR,
+							(errcode(ERRCODE_DUPLICATE_OBJECT),
+							errmsg("trigger \"%s\" already exists in the database",
+									trigname)));
+			}
+			systable_endscan(tgscan_desc);
+			if (TRIGGER_FOR_INSTEAD(tgtype)) {
+				ScanKeyInit(&key,
+						Anum_pg_trigger_tgrelid,
+						BTEqualStrategyNumber, F_OIDEQ,
+						ObjectIdGetDatum(RelationGetRelid(rel)));
+				tgscan_desc = systable_beginscan(tgrel, TriggerRelidNameIndexId, true, NULL, 1, &key);
+				while (HeapTupleIsValid(tuple = systable_getnext(tgscan_desc)))
+				{
+					Form_pg_trigger pg_trigger = (Form_pg_trigger) GETSTRUCT(tuple);
+					if (TRIGGER_FOR_UPDATE(tgtype) &&
+						TRIGGER_TYPE_MATCHES(pg_trigger->tgtype, TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_UPDATE)) {
+						ereport(ERROR,
+								(errcode(ERRCODE_DUPLICATE_OBJECT),
+								 errmsg("cannot create trigger \"%s\" for relation \"%s\" because an INSTEAD OF UPDATE trigger already exists on this object.",
+									 trigname, RelationGetRelationName(rel))));
+					} else if (TRIGGER_FOR_INSERT(tgtype) &&
+								TRIGGER_TYPE_MATCHES(pg_trigger->tgtype, TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_INSERT)) {
+						ereport(ERROR,
+								(errcode(ERRCODE_DUPLICATE_OBJECT),
+								 errmsg("cannot create trigger \"%s\" for relation \"%s\" because an INSTEAD OF INSERT trigger already exists on this object.",
+									 trigname, RelationGetRelationName(rel))));
+					} else if (TRIGGER_FOR_DELETE(tgtype) &&
+								TRIGGER_TYPE_MATCHES(pg_trigger->tgtype, TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_DELETE)) {
+						ereport(ERROR,
+								(errcode(ERRCODE_DUPLICATE_OBJECT),
+								errmsg("cannot create trigger \"%s\" for relation \"%s\" because an INSTEAD OF DELETE trigger already exists on this object.",
+									trigname, RelationGetRelationName(rel))));
+					}
+				}
+				systable_endscan(tgscan_desc);
+			}
+		}
 	}
 
 	/*
@@ -1065,6 +1191,15 @@ CreateTriggerFiringOn(const CreateTrigStmt *stmt, const char *queryString,
 	referenced.objectId = funcoid;
 	referenced.objectSubId = 0;
 	recordDependencyOn(&myself, &referenced, DEPENDENCY_NORMAL);
+
+	/*
+	 * For composite triggers, add dependency from trigger function
+	 * to trigger so that a drop trigger will result in cascade drop
+	 * for function as well. Trigger functions are created as part of
+	 * create trigger for composite triggers.
+	 */
+	if (is_composite_trigger)
+		recordDependencyOn(&referenced, &myself, DEPENDENCY_NORMAL);
 
 	if (isInternal && OidIsValid(constraintOid))
 	{
@@ -1458,7 +1593,8 @@ RangeVarCallbackForRenameTrigger(const RangeVar *rv, Oid relid, Oid oldrelid,
 				 errdetail_relkind_not_supported(form->relkind)));
 
 	/* you must own the table to rename one of its triggers */
-	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
+	if (!object_ownercheck(RelationRelationId, relid, GetUserId()) &&
+		!IS_BBF_DB_DDLADMIN(get_rel_namespace(relid)))
 		aclcheck_error(ACLCHECK_NOT_OWNER, get_relkind_objtype(get_rel_relkind(relid)), rv->relname);
 	if (!allowSystemTableMods && IsSystemClass(relid, form))
 		ereport(ERROR,
@@ -2041,13 +2177,16 @@ SetTriggerFlags(TriggerDesc *trigdesc, Trigger *trigger)
 							 TRIGGER_TYPE_AFTER, TRIGGER_TYPE_INSERT);
 	trigdesc->trig_insert_instead_row |=
 		TRIGGER_TYPE_MATCHES(tgtype, TRIGGER_TYPE_ROW,
-							 TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_INSERT);
+							TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_INSERT);
 	trigdesc->trig_insert_before_statement |=
 		TRIGGER_TYPE_MATCHES(tgtype, TRIGGER_TYPE_STATEMENT,
 							 TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_INSERT);
 	trigdesc->trig_insert_after_statement |=
 		TRIGGER_TYPE_MATCHES(tgtype, TRIGGER_TYPE_STATEMENT,
 							 TRIGGER_TYPE_AFTER, TRIGGER_TYPE_INSERT);
+	trigdesc->trig_insert_instead_statement |=
+		TRIGGER_TYPE_MATCHES(tgtype, TRIGGER_TYPE_STATEMENT,
+							TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_INSERT);
 	trigdesc->trig_update_before_row |=
 		TRIGGER_TYPE_MATCHES(tgtype, TRIGGER_TYPE_ROW,
 							 TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_UPDATE);
@@ -2063,6 +2202,9 @@ SetTriggerFlags(TriggerDesc *trigdesc, Trigger *trigger)
 	trigdesc->trig_update_after_statement |=
 		TRIGGER_TYPE_MATCHES(tgtype, TRIGGER_TYPE_STATEMENT,
 							 TRIGGER_TYPE_AFTER, TRIGGER_TYPE_UPDATE);
+	trigdesc->trig_update_instead_statement |=
+		TRIGGER_TYPE_MATCHES(tgtype, TRIGGER_TYPE_STATEMENT,
+							TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_UPDATE);
 	trigdesc->trig_delete_before_row |=
 		TRIGGER_TYPE_MATCHES(tgtype, TRIGGER_TYPE_ROW,
 							 TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_DELETE);
@@ -2078,6 +2220,9 @@ SetTriggerFlags(TriggerDesc *trigdesc, Trigger *trigger)
 	trigdesc->trig_delete_after_statement |=
 		TRIGGER_TYPE_MATCHES(tgtype, TRIGGER_TYPE_STATEMENT,
 							 TRIGGER_TYPE_AFTER, TRIGGER_TYPE_DELETE);
+	trigdesc->trig_delete_instead_statement |=
+		TRIGGER_TYPE_MATCHES(tgtype, TRIGGER_TYPE_STATEMENT,
+							TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_DELETE);
 	/* there are no row-level truncate triggers */
 	trigdesc->trig_truncate_before_statement |=
 		TRIGGER_TYPE_MATCHES(tgtype, TRIGGER_TYPE_STATEMENT,
@@ -2343,7 +2488,8 @@ ExecCallTriggerFunc(TriggerData *trigdata,
 	Assert(((TRIGGER_FIRED_BY_INSERT(trigdata->tg_event) ||
 			 TRIGGER_FIRED_BY_UPDATE(trigdata->tg_event) ||
 			 TRIGGER_FIRED_BY_DELETE(trigdata->tg_event)) &&
-			TRIGGER_FIRED_AFTER(trigdata->tg_event) &&
+			(TRIGGER_FIRED_AFTER(trigdata->tg_event) ||
+			(TRIGGER_FIRED_INSTEAD(trigdata->tg_event) && sql_dialect == SQL_DIALECT_TSQL)) &&
 			!(trigdata->tg_event & AFTER_TRIGGER_DEFERRABLE) &&
 			!(trigdata->tg_event & AFTER_TRIGGER_INITDEFERRED)) ||
 		   (trigdata->tg_oldtable == NULL && trigdata->tg_newtable == NULL));
@@ -2384,15 +2530,24 @@ ExecCallTriggerFunc(TriggerData *trigdata,
 	MyTriggerDepth++;
 	PG_TRY();
 	{
+		triggerInvocationSequence = lappend_oid(triggerInvocationSequence, trigdata->tg_trigger->tgoid);
 		result = FunctionCallInvoke(fcinfo);
 	}
 	PG_FINALLY();
 	{
 		MyTriggerDepth--;
+		triggerInvocationSequence = list_delete_last(triggerInvocationSequence);
 	}
 	PG_END_TRY();
 
-	pgstat_end_function_usage(&fcusage, true);
+	if (pltsql_pgstat_end_function_usage_hook)
+	{
+		(*pltsql_pgstat_end_function_usage_hook)(fcinfo,  &fcusage, PROKIND_FUNCTION, true);
+	}
+	else
+	{
+		pgstat_end_function_usage(&fcusage, true);
+	}
 
 	MemoryContextSwitchTo(oldContext);
 
@@ -2582,6 +2737,99 @@ ExecARInsertTriggers(EState *estate, ResultRelInfo *relinfo,
 							  recheckIndexes, NULL,
 							  transition_capture,
 							  false);
+}
+
+void
+ExecIRInsertTriggersTSQL(EState *estate, ResultRelInfo *relinfo,
+					TupleTableSlot *slot,
+					TransitionCaptureState *transition_capture)
+{
+	TriggerDesc *trigdesc = relinfo->ri_TrigDesc;
+
+	if ((trigdesc && trigdesc->trig_insert_instead_statement) && 
+		(transition_capture && transition_capture->tcs_insert_new_table)){
+		InsteadofTriggerSaveEvent(estate, relinfo, TRIGGER_EVENT_INSERT,
+							  true, NULL, slot,
+							  NULL,
+							  transition_capture);
+	}
+}
+
+void
+ExecIRDeleteTriggersTSQL(EState *estate, ResultRelInfo *relinfo,
+					ItemPointer tupleid,
+					HeapTuple fdw_trigtuple,
+					TransitionCaptureState *transition_capture)
+{
+	TriggerDesc *trigdesc;
+	TupleTableSlot *slot;
+	trigdesc = relinfo->ri_TrigDesc;
+	if ((trigdesc && trigdesc->trig_delete_instead_statement) && 
+		(transition_capture && transition_capture->tcs_delete_old_table)){
+		Assert(HeapTupleIsValid(fdw_trigtuple) ^ ItemPointerIsValid(tupleid));
+		slot = ExecGetTriggerOldSlot(estate, relinfo);
+		if (fdw_trigtuple == NULL)
+			GetTupleForTrigger(estate,
+							   NULL,
+							   relinfo,
+							   tupleid,
+							   LockTupleExclusive,
+							   slot,
+							   false /* do_epq_recheck */ ,
+							   NULL,
+							   NULL,
+							   NULL);
+		else
+			ExecForceStoreHeapTuple(fdw_trigtuple, slot, false);
+
+		InsteadofTriggerSaveEvent(estate, relinfo, TRIGGER_EVENT_DELETE,
+							true, slot, NULL,
+							NULL,
+							transition_capture);
+	}
+}
+
+void ExecIRUpdateTriggersTSQL(EState *estate,
+								 ResultRelInfo *relinfo,
+								 ItemPointer tupleid,
+								 HeapTuple fdw_trigtuple,
+								 TupleTableSlot *newslot,
+								 TransitionCaptureState *transition_capture)
+{
+	TriggerDesc *trigdesc = relinfo->ri_TrigDesc;
+	TupleTableSlot *oldslot = ExecGetTriggerOldSlot(estate, relinfo);
+
+	ExecClearTuple(oldslot);
+	if ((trigdesc && trigdesc->trig_update_instead_statement) ||
+		(transition_capture &&
+		 (transition_capture->tcs_update_old_table ||
+		  transition_capture->tcs_update_new_table)))
+	{
+		/*
+		 * Note: if the UPDATE is converted into a DELETE+INSERT as part of
+		 * update-partition-key operation, then this function is also called
+		 * separately for DELETE and INSERT to capture transition table rows.
+		 * In such case, either old tuple or new tuple can be NULL.
+		 */
+		if (fdw_trigtuple == NULL && ItemPointerIsValid(tupleid))
+			GetTupleForTrigger(estate,
+							   NULL,
+							   relinfo,
+							   tupleid,
+							   LockTupleExclusive,
+							   oldslot,
+							   false /* do_epq_recheck */ ,
+							   NULL,
+							   NULL,
+							   NULL);
+		else if (fdw_trigtuple != NULL)
+			ExecForceStoreHeapTuple(fdw_trigtuple, oldslot, false);
+
+		InsteadofTriggerSaveEvent(estate, relinfo, TRIGGER_EVENT_UPDATE,
+							  true, oldslot, newslot,
+							  ExecGetAllUpdatedCols(relinfo, estate),
+							  transition_capture);
+	}
 }
 
 bool
@@ -3924,6 +4172,31 @@ struct AfterTriggersQueryData
 	List	   *tables;			/* list of AfterTriggersTableData, see below */
 };
 
+/*
+ * TSQL triggers are kept in different data structures
+ * to support transaction commands inside triggers. These
+ * structures are allocated using memory context of
+ * TSQL executor rather than current transaction context
+ */
+typedef struct CompositeTriggerData
+{
+	AfterTriggersQueryData data;
+	int triggerLevel;
+	uint32 xactSubxid;
+	bool cleanupReq;
+	int query_depth;
+	struct CompositeTriggerData *next;
+} CompositeTriggerData;
+
+typedef struct CompositeTriggers
+{
+	CompositeTriggerData *triggers;
+	MemoryContext curCxt;
+	int triggerLevel;
+} CompositeTriggers;
+
+static CompositeTriggers compositeTriggers = {NULL, NULL, 0};
+
 struct AfterTriggersTransData
 {
 	/* these fields are just for resetting at subtrans abort: */
@@ -3941,6 +4214,7 @@ struct AfterTriggersTableData
 	bool		closed;			/* true when no longer OK to add tuples */
 	bool		before_trig_done;	/* did we already queue BS triggers? */
 	bool		after_trig_done;	/* did we already queue AS triggers? */
+	bool		instead_trig_done;  /* did we already queue IS triggers? */
 	AfterTriggerEventList after_trig_events;	/* if so, saved list pointer */
 
 	/* "old" transition table for UPDATE/DELETE, if any */
@@ -3979,7 +4253,7 @@ static void TransitionTableAddTuple(EState *estate,
 									TupleTableSlot *slot,
 									TupleTableSlot *original_insert_tuple,
 									Tuplestorestate *tuplestore);
-static void AfterTriggerFreeQuery(AfterTriggersQueryData *qs);
+static void AfterTriggerFreeQuery(AfterTriggersQueryData *qs, bool free_tables);
 static SetConstraintState SetConstraintStateCreate(int numalloc);
 static SetConstraintState SetConstraintStateCopy(SetConstraintState origstate);
 static SetConstraintState SetConstraintStateAddItem(SetConstraintState state,
@@ -4618,6 +4892,87 @@ AfterTriggerExecute(EState *estate,
 		InstrStopTrigger(instr + tgindx, 1);
 }
 
+IOTState
+ExecISInsertTriggers(EState *estate, ResultRelInfo *relinfo, TransitionCaptureState *transition_capture)
+{
+	Relation	rel = relinfo->ri_RelationDesc;
+	TriggerDesc *trigdesc;
+    IOTState prevState;
+    trigdesc = relinfo->ri_TrigDesc;
+    if (trigdesc == NULL)
+		return IOT_NOT_REQUIRED;
+	
+	if (!trigdesc->trig_insert_instead_statement || !isTsqlInsteadofTriggerExecution(estate, relinfo, TRIGGER_EVENT_INSERT))
+	{
+		set_iot_state(RelationGetRelid(rel), CMD_INSERT, IOT_NOT_REQUIRED);
+		return IOT_NOT_REQUIRED;
+	}
+
+    // if the trigger is already fired or not required
+    prevState = instead_stmt_triggers_fired(RelationGetRelid(rel), CMD_INSERT);
+    if (prevState != IOT_NOT_FIRED){
+    	return prevState;
+	}
+
+	InsteadofTriggerSaveEvent(estate, relinfo, TRIGGER_EVENT_INSERT,
+							 false, NULL, NULL, NULL, transition_capture);
+    return IOT_FIRED;
+}
+
+IOTState
+ExecISUpdateTriggers(EState *estate, ResultRelInfo *relinfo, TransitionCaptureState *transition_capture)
+{
+	TriggerDesc *trigdesc;
+	IOTState prevState;
+
+	trigdesc = relinfo->ri_TrigDesc;
+
+	if (trigdesc == NULL)
+		return IOT_NOT_REQUIRED;
+
+	if (!trigdesc->trig_update_instead_statement || !isTsqlInsteadofTriggerExecution(estate, relinfo, TRIGGER_EVENT_UPDATE))
+	{
+		set_iot_state(RelationGetRelid(relinfo->ri_RelationDesc), CMD_UPDATE, IOT_NOT_REQUIRED);
+		return IOT_NOT_REQUIRED;
+	}
+
+	prevState = instead_stmt_triggers_fired(RelationGetRelid(relinfo->ri_RelationDesc), CMD_UPDATE);
+	// if the trigger is already fired or not required
+	if (prevState != IOT_NOT_FIRED)
+		return prevState;
+
+	InsteadofTriggerSaveEvent(estate, relinfo, TRIGGER_EVENT_UPDATE,
+						 false, NULL, NULL,
+						 ExecGetAllUpdatedCols(relinfo, estate),
+						 transition_capture);
+	return IOT_FIRED;
+}
+
+IOTState
+ExecISDeleteTriggers(EState *estate, ResultRelInfo *relinfo, TransitionCaptureState *transition_capture)
+{
+	TriggerDesc *trigdesc;
+	IOTState prevState;
+
+	trigdesc = relinfo->ri_TrigDesc;
+
+	if (trigdesc == NULL)
+		return IOT_NOT_REQUIRED;
+
+	if (!trigdesc->trig_delete_instead_statement || !isTsqlInsteadofTriggerExecution(estate, relinfo, TRIGGER_EVENT_DELETE))
+	{
+		set_iot_state(RelationGetRelid(relinfo->ri_RelationDesc), CMD_DELETE, IOT_NOT_REQUIRED);
+		return IOT_NOT_REQUIRED;
+	}
+	prevState = instead_stmt_triggers_fired(RelationGetRelid(relinfo->ri_RelationDesc), CMD_DELETE);
+	// if the trigger is already fired or not required
+	if (prevState != IOT_NOT_FIRED)
+		return prevState;
+
+	InsteadofTriggerSaveEvent(estate, relinfo, TRIGGER_EVENT_DELETE,
+						  false, NULL, NULL, NULL, transition_capture);
+	return IOT_FIRED;
+}
 
 /*
  * afterTriggerMarkEvents()
@@ -4912,12 +5267,22 @@ GetAfterTriggersTableData(Oid relid, CmdType cmdType)
 			return table;
 	}
 
-	oldcxt = MemoryContextSwitchTo(CurTransactionContext);
+	if (compositeTriggers.triggerLevel > 0 )
+		oldcxt = MemoryContextSwitchTo(compositeTriggers.curCxt);
+	else
+		oldcxt = MemoryContextSwitchTo(CurTransactionContext);
 
 	table = palloc0_object(AfterTriggersTableData);
 	table->relid = relid;
 	table->cmdType = cmdType;
 	qs->tables = lappend(qs->tables, table);
+
+	/* Keep additional reference to tables inside TSQL trigger data */
+	if (compositeTriggers.triggerLevel > 0 )
+	{
+		AddCompositeTriggerLevelData();
+		compositeTriggers.triggers->data.tables = lappend(compositeTriggers.triggers->data.tables, table);
+	}
 
 	MemoryContextSwitchTo(oldcxt);
 
@@ -4943,7 +5308,10 @@ GetAfterTriggersStoreSlot(AfterTriggersTableData *table,
 		 * AfterTriggerFreeQuery().  However, the passed-in tupdesc might have
 		 * a different lifespan, so we'd better make a copy of that.
 		 */
-		oldcxt = MemoryContextSwitchTo(CurTransactionContext);
+		if (compositeTriggers.triggerLevel > 0 )
+			oldcxt = MemoryContextSwitchTo(compositeTriggers.curCxt);
+		else
+			oldcxt = MemoryContextSwitchTo(CurTransactionContext);
 		tupdesc = CreateTupleDescCopy(tupdesc);
 		table->storeslot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
 		MemoryContextSwitchTo(oldcxt);
@@ -5022,6 +5390,24 @@ MakeTransitionCaptureState(TriggerDesc *trigdesc, Oid relid, CmdType cmdType)
 			need_old_upd = need_new_upd = need_old_del = need_new_ins = false;
 			break;
 	}
+
+	/**
+	 * In Tsql for babelfish, it allows to use deleted in after/instead of 
+	 * insert statment, and it allows to use inserted in after/instead of
+	 * delete statment as well, so we'll init both old and new transition tables
+	 * for Tsql dialect
+	 * */
+	if (sql_dialect == SQL_DIALECT_TSQL && (need_old_del || need_new_ins))
+	{
+		need_new_ins = true;
+		need_old_del = true;
+		/*
+		 * FIXME: setting need_new_upd to true seems to be working currently
+		 * but we need to investigate these flags and fix the implementation.
+		 */
+		need_new_upd = true;
+	}
+
 	if (!need_old_upd && !need_new_upd && !need_new_ins && !need_old_del)
 		return NULL;
 
@@ -5066,7 +5452,10 @@ MakeTransitionCaptureState(TriggerDesc *trigdesc, Oid relid, CmdType cmdType)
 		del_table = NULL;
 
 	/* Now create required tuplestore(s), if we don't have them already. */
-	oldcxt = MemoryContextSwitchTo(CurTransactionContext);
+	if (compositeTriggers.triggerLevel > 0 )
+		oldcxt = MemoryContextSwitchTo(compositeTriggers.curCxt);
+	else
+		oldcxt = MemoryContextSwitchTo(CurTransactionContext);
 	saveResourceOwner = CurrentResourceOwner;
 	CurrentResourceOwner = CurTransactionResourceOwner;
 
@@ -5078,6 +5467,28 @@ MakeTransitionCaptureState(TriggerDesc *trigdesc, Oid relid, CmdType cmdType)
 		del_table->old_tuplestore = tuplestore_begin_heap(false, false, work_mem);
 	if (need_new_ins && ins_table->new_tuplestore == NULL)
 		ins_table->new_tuplestore = tuplestore_begin_heap(false, false, work_mem);
+
+	/*
+	 * BABELFISH: TSQL triggers are implicitly created with and old and new
+	 * transition tables called "deleted" and "inserted" respectively. Since
+	 * we've replaced the tcs_private field with individual ins, upd, del
+	 * fields, with INSERTs we no longer create an empty tuplestore for old
+	 * transition table and similarly for DELETEs we don't create a new one.
+	 * However, since these transition tables are atleast accessible from a
+	 * TSQL trigger, we should have an empty tuplestore for both of them
+	 * anyway.
+	 *
+	 * Since these will be empty as per behaviour of INSERT and DELETE
+	 * triggers, we are okay with simply creating an empty tuplestore for
+	 * them.
+	 */
+	if (sql_dialect == SQL_DIALECT_TSQL)
+	{
+		if (ins_table && ins_table->old_tuplestore == NULL)
+			ins_table->old_tuplestore = tuplestore_begin_heap(false, false, work_mem);
+		if (del_table && del_table->new_tuplestore == NULL)
+			del_table->new_tuplestore = tuplestore_begin_heap(false, false, work_mem);
+	}
 
 	CurrentResourceOwner = saveResourceOwner;
 	MemoryContextSwitchTo(oldcxt);
@@ -5095,6 +5506,25 @@ MakeTransitionCaptureState(TriggerDesc *trigdesc, Oid relid, CmdType cmdType)
 	return state;
 }
 
+bool
+isTsqlInsteadofTriggerExecution(EState *estate, ResultRelInfo *relinfo, TriggerEvent event)
+{
+	TriggerDesc *trigdesc;
+	int i;
+	trigdesc = relinfo->ri_TrigDesc;
+	for (i = 0; i < trigdesc->numtriggers; i++)
+	{
+		Trigger *trigger = &trigdesc->triggers[i];
+		if (TriggerEnabled(estate, relinfo, trigger, event, NULL, NULL, NULL) &&
+			(TRIGGER_TYPE_MATCHES(trigger->tgtype, TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_INSERT) ||
+			 TRIGGER_TYPE_MATCHES(trigger->tgtype, TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_UPDATE) ||
+			 TRIGGER_TYPE_MATCHES(trigger->tgtype, TRIGGER_TYPE_STATEMENT, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_DELETE)))
+		{
+			return !TsqlRecuresiveCheck(relinfo);
+		}
+	}
+	return false;
+}
 
 /* ----------
  * AfterTriggerBeginXact()
@@ -5233,7 +5663,7 @@ AfterTriggerEndQuery(EState *estate)
 	}
 
 	/* Release query-level-local storage, including tuplestores if any */
-	AfterTriggerFreeQuery(&afterTriggers.query_stack[afterTriggers.query_depth]);
+	AfterTriggerFreeQuery(&afterTriggers.query_stack[afterTriggers.query_depth], FreeTriggerTable(afterTriggers.query_depth));
 
 	afterTriggers.query_depth--;
 }
@@ -5247,7 +5677,7 @@ AfterTriggerEndQuery(EState *estate)
  *	and then called again for the same query level.
  */
 static void
-AfterTriggerFreeQuery(AfterTriggersQueryData *qs)
+AfterTriggerFreeQuery(AfterTriggersQueryData *qs, bool free_tables)
 {
 	Tuplestorestate *ts;
 	List	   *tables;
@@ -5261,6 +5691,13 @@ AfterTriggerFreeQuery(AfterTriggersQueryData *qs)
 	qs->fdw_tuplestore = NULL;
 	if (ts)
 		tuplestore_end(ts);
+
+	/* Babelfish triggers will remove transition tables later */
+	if (!free_tables)
+	{
+		qs->tables = NIL;
+		return;
+	}
 
 	/* Release per-table subsidiary storage */
 	tables = qs->tables;
@@ -5485,6 +5922,17 @@ AfterTriggerEndSubXact(bool isCommit)
 	else
 	{
 		/*
+		 * Babelfish triggers will skip relation table cleanup
+		 * if savepoint rollback has already done it
+		 */
+		CompositeTriggerData *trigger = compositeTriggers.triggers;
+		while (trigger != NULL)
+		{
+			if (trigger->xactSubxid == GetCurrentSubTransactionId())
+				trigger->cleanupReq = false;
+			trigger = trigger->next;
+		}
+		/*
 		 * Aborting.  It is possible subxact start failed before calling
 		 * AfterTriggerBeginSubXact, in which case we mustn't risk touching
 		 * trans_stack levels that aren't there.
@@ -5501,7 +5949,7 @@ AfterTriggerEndSubXact(bool isCommit)
 		while (afterTriggers.query_depth > afterTriggers.trans_stack[my_level].query_depth)
 		{
 			if (afterTriggers.query_depth < afterTriggers.maxquerydepth)
-				AfterTriggerFreeQuery(&afterTriggers.query_stack[afterTriggers.query_depth]);
+				AfterTriggerFreeQuery(&afterTriggers.query_stack[afterTriggers.query_depth], FreeTriggerTable(afterTriggers.query_depth));
 			afterTriggers.query_depth--;
 		}
 		Assert(afterTriggers.query_depth ==
@@ -6147,6 +6595,220 @@ AfterTriggerPendingOnRel(Oid relid)
 	return false;
 }
 
+static void
+InsteadofTriggerSaveEvent(EState *estate, ResultRelInfo *relinfo,
+					  int event, bool row_trigger,
+					  TupleTableSlot *oldslot, TupleTableSlot *newslot,
+					  Bitmapset *modifiedCols,
+					  TransitionCaptureState *transition_capture)
+{
+	Relation	rel = relinfo->ri_RelationDesc;
+	TriggerDesc *trigdesc = relinfo->ri_TrigDesc;
+	AfterTriggerEventData new_event;
+	AfterTriggerSharedData new_shared;
+	int			tgtype_event;
+	int			tgtype_level;
+	int			i;
+
+	if (row_trigger && transition_capture != NULL)
+	{
+		TupleTableSlot *original_insert_tuple = transition_capture->tcs_original_insert_tuple;
+		TupleConversionMap *map = relinfo->ri_ChildToRootMap;
+		bool		delete_old_table = transition_capture->tcs_delete_old_table;
+		bool		update_old_table = transition_capture->tcs_update_old_table;
+		bool		update_new_table = transition_capture->tcs_update_new_table;
+		bool		insert_new_table = transition_capture->tcs_insert_new_table;
+
+		/*
+		 * For INSERT events NEW should be non-NULL, for DELETE events OLD
+		 * should be non-NULL, whereas for UPDATE events normally both OLD and
+		 * NEW are non-NULL.  But for UPDATE events fired for capturing
+		 * transition tuples during UPDATE partition-key row movement, OLD is
+		 * NULL when the event is for a row being inserted, whereas NEW is
+		 * NULL when the event is for a row being deleted.
+		 */
+		Assert(!(event == TRIGGER_EVENT_DELETE && delete_old_table &&
+				 TupIsNull(oldslot)));
+		Assert(!(event == TRIGGER_EVENT_INSERT && insert_new_table &&
+				 TupIsNull(newslot)));
+
+		if (!TupIsNull(oldslot) &&
+			((event == TRIGGER_EVENT_DELETE && delete_old_table) ||
+			 (event == TRIGGER_EVENT_UPDATE && update_old_table)))
+		{
+			Tuplestorestate *old_tuplestore;
+
+			if(event == TRIGGER_EVENT_DELETE)
+			{
+				old_tuplestore = transition_capture->tcs_delete_private->old_tuplestore;
+			}
+			else if (event == TRIGGER_EVENT_UPDATE)
+			{
+				old_tuplestore = transition_capture->tcs_update_private->old_tuplestore;
+			}
+
+			if (map != NULL)
+			{
+				AfterTriggersTableData *table;
+				TupleTableSlot *storeslot;
+
+				/* Use appropriate private based on event type */
+				if (event == TRIGGER_EVENT_DELETE)
+					table = transition_capture->tcs_delete_private;
+				else
+					table = transition_capture->tcs_update_private;
+
+				storeslot = GetAfterTriggersStoreSlot(table, map->outdesc);
+				execute_attr_map_slot(map->attrMap, oldslot, storeslot);
+				tuplestore_puttupleslot(old_tuplestore, storeslot);
+			}
+			else
+				tuplestore_puttupleslot(old_tuplestore, oldslot);
+		}
+
+		if (!TupIsNull(newslot) &&
+			((event == TRIGGER_EVENT_INSERT && insert_new_table) ||
+			 (event == TRIGGER_EVENT_UPDATE && update_new_table)))
+		{
+			Tuplestorestate *new_tuplestore;
+
+			if(event == TRIGGER_EVENT_INSERT)
+			{
+				new_tuplestore = transition_capture->tcs_insert_private->new_tuplestore;
+			}
+			else if (event == TRIGGER_EVENT_UPDATE)
+			{
+				new_tuplestore = transition_capture->tcs_update_private->new_tuplestore;
+			}
+
+			if (original_insert_tuple != NULL)
+				tuplestore_puttupleslot(new_tuplestore,
+										original_insert_tuple);
+			else if (map != NULL)
+			{
+				AfterTriggersTableData *table;
+				TupleTableSlot *storeslot;
+
+				/* Use appropriate private based on event type */
+				if (event == TRIGGER_EVENT_INSERT)
+					table = transition_capture->tcs_insert_private;
+				else
+					table = transition_capture->tcs_update_private;
+
+				storeslot = GetAfterTriggersStoreSlot(table, map->outdesc);
+				execute_attr_map_slot(map->attrMap, newslot, storeslot);
+				tuplestore_puttupleslot(new_tuplestore, storeslot);
+			}
+			else
+				tuplestore_puttupleslot(new_tuplestore, newslot);
+		}
+
+		/*
+		 * transition tables are the only reason we're here, return. 
+		 */
+		return;
+	}
+
+	switch (event)
+	{
+		case TRIGGER_EVENT_INSERT:
+			tgtype_event = TRIGGER_TYPE_INSERT;
+			Assert(oldslot == NULL);
+			Assert(newslot == NULL);
+			ItemPointerSetInvalid(&(new_event.ate_ctid1));
+			ItemPointerSetInvalid(&(new_event.ate_ctid2));
+			cancel_prior_stmt_triggers(RelationGetRelid(rel),
+										CMD_INSERT, event);
+			break;
+		case TRIGGER_EVENT_DELETE:
+			tgtype_event = TRIGGER_TYPE_DELETE;
+			Assert(oldslot == NULL);
+			Assert(newslot == NULL);
+			ItemPointerSetInvalid(&(new_event.ate_ctid1));
+			ItemPointerSetInvalid(&(new_event.ate_ctid2));
+			cancel_prior_stmt_triggers(RelationGetRelid(rel),
+										CMD_DELETE, event);
+
+			break;
+		case TRIGGER_EVENT_UPDATE:
+			tgtype_event = TRIGGER_TYPE_UPDATE;
+			Assert(oldslot == NULL);
+			Assert(newslot == NULL);
+			ItemPointerSetInvalid(&(new_event.ate_ctid1));
+			ItemPointerSetInvalid(&(new_event.ate_ctid2));
+			cancel_prior_stmt_triggers(RelationGetRelid(rel),
+										CMD_UPDATE, event);
+			break;
+		default:
+			elog(ERROR, "invalid insteadof-trigger event code: %d", event);
+			tgtype_event = 0;	/* keep compiler quiet */
+			break;
+	}
+
+	new_event.ate_flags = AFTER_TRIGGER_1CTID;
+	tgtype_level = TRIGGER_TYPE_STATEMENT;
+
+	for (i = 0; i < trigdesc->numtriggers; i++)
+	{
+		MemoryContext oldCxt;
+		MemoryContext oldEventCxt;
+		Trigger    *trigger = &trigdesc->triggers[i];
+		if (!TRIGGER_TYPE_MATCHES(trigger->tgtype,
+								  tgtype_level,
+								  TRIGGER_TYPE_INSTEAD,
+								  tgtype_event))
+			continue;
+		if (!TriggerEnabled(estate, relinfo, trigger, event,
+							modifiedCols, oldslot, newslot))
+			continue;
+
+		/*
+		 * Fill in event structure and add it to the current query's queue.
+		 * Note we set ats_table to NULL whenever this trigger doesn't use
+		 * transition tables, to improve sharability of the shared event data.
+		 */
+		new_shared.ats_event =
+			(event & TRIGGER_EVENT_OPMASK) |
+			(trigger->tgdeferrable ? AFTER_TRIGGER_DEFERRABLE : 0) |
+			(trigger->tginitdeferred ? AFTER_TRIGGER_INITDEFERRED : 0);
+		new_shared.ats_tgoid = trigger->tgoid;
+		new_shared.ats_relid = RelationGetRelid(rel);
+		new_shared.ats_rolid = GetUserId();
+		new_shared.ats_firing_id = 0;
+		if ((trigger->tgoldtable || trigger->tgnewtable) &&
+			transition_capture != NULL)
+		{
+			/* Use appropriate private based on event type */
+			switch (event)
+			{
+				case TRIGGER_EVENT_INSERT:
+					new_shared.ats_table = transition_capture->tcs_insert_private;
+					break;
+				case TRIGGER_EVENT_UPDATE:
+					new_shared.ats_table = transition_capture->tcs_update_private;
+					break;
+				case TRIGGER_EVENT_DELETE:
+					new_shared.ats_table = transition_capture->tcs_delete_private;
+					break;
+				default:
+					new_shared.ats_table = NULL;
+					break;
+			}
+		}
+		else
+			new_shared.ats_table = NULL;
+		new_shared.ats_modifiedcols = modifiedCols;
+		oldCxt = MemoryContextSwitchTo(compositeTriggers.curCxt);
+		oldEventCxt = afterTriggers.event_cxt;
+		AddCompositeTriggerLevelData();
+		afterTriggers.event_cxt = CurrentMemoryContext;
+		afterTriggerAddEvent(&compositeTriggers.triggers->data.events, &new_event, &new_shared);
+		afterTriggers.event_cxt = oldEventCxt;
+		MemoryContextSwitchTo(oldCxt);
+	}
+}
+
+
 /* ----------
  * AfterTriggerSaveEvent()
  *
@@ -6581,7 +7243,23 @@ AfterTriggerSaveEvent(EState *estate, ResultRelInfo *relinfo,
 			new_shared.ats_table = NULL;
 		new_shared.ats_modifiedcols = modifiedCols;
 
-		afterTriggerAddEvent(&afterTriggers.query_stack[afterTriggers.query_depth].events,
+		/*
+		 * In case of Babelfish triggers, add events to babelfihs
+		 * trigger data list
+		 */
+		if (compositeTriggers.triggerLevel > 0 &&
+			IsCompositeTrigger(trigger->tgfoid, NULL))
+		{
+			MemoryContext oldCxt = MemoryContextSwitchTo(compositeTriggers.curCxt);
+			MemoryContext oldEventCxt = afterTriggers.event_cxt;
+			AddCompositeTriggerLevelData();
+			afterTriggers.event_cxt = CurrentMemoryContext;
+			afterTriggerAddEvent(&compositeTriggers.triggers->data.events, &new_event, &new_shared);
+			afterTriggers.event_cxt = oldEventCxt;
+			MemoryContextSwitchTo(oldCxt);
+		}
+		else
+			afterTriggerAddEvent(&afterTriggers.query_stack[afterTriggers.query_depth].events,
 							 &new_event, &new_shared);
 	}
 
@@ -6627,6 +7305,48 @@ before_stmt_triggers_fired(Oid relid, CmdType cmdType)
 	table = GetAfterTriggersTableData(relid, cmdType);
 	result = table->before_trig_done;
 	table->before_trig_done = true;
+	return result;
+}
+
+static void
+set_iot_state(Oid relid, CmdType cmdType, IOTState newState)
+{
+	AfterTriggersTableData *table;
+
+	if (afterTriggers.query_depth < 0 ||
+		afterTriggers.query_depth >= afterTriggers.maxquerydepth)
+		return;
+	table = GetAfterTriggersTableData(relid, cmdType);
+	table->instead_trig_done = newState;
+}
+/*
+ * Detect whether we already queued INSTEAD STATEMENT triggers for the given
+ * relation + operation, and set the flag so the next call will report "true".
+ */
+static IOTState
+instead_stmt_triggers_fired(Oid relid, CmdType cmdType)
+{
+	IOTState		result;
+	AfterTriggersTableData *table;
+
+	/* Check state, like AfterTriggerSaveEvent. */
+	if (afterTriggers.query_depth < 0)
+		elog(ERROR, "instead_stmt_triggers_fired() called outside of query");
+
+	/* Be sure we have enough space to record events at this query depth. */
+	if (afterTriggers.query_depth >= afterTriggers.maxquerydepth)
+		AfterTriggerEnlargeQueryState();
+
+	/*
+	 * We keep this state in the AfterTriggersTableData that also holds
+	 * transition tables for the relation + operation.  In this way, if we are
+	 * forced to make a new set of transition tables because more tuples get
+	 * entered after we've already fired triggers, we will allow a new set of
+	 * statement triggers to get queued.
+	 */
+	table = GetAfterTriggersTableData(relid, cmdType);
+	result = table->instead_trig_done;
+	table->instead_trig_done = IOT_FIRED;
 	return result;
 }
 
@@ -6716,6 +7436,13 @@ cancel_prior_stmt_triggers(Oid relid, CmdType cmdType, int tgevent)
 	}
 done:
 
+	/*
+	 * BABELFISH: Also cancel matching statement-level events in the composite
+	 * trigger event list, which the query_stack scan above does not reach.
+	 */
+	if (table->after_trig_done)
+		cancel_prior_composite_stmt_triggers(relid, tgevent);
+
 	/* In any case, save current insertion point for next time */
 	table->after_trig_done = true;
 	table->after_trig_events = qs->events;
@@ -6742,6 +7469,218 @@ Datum
 pg_trigger_depth(PG_FUNCTION_ARGS)
 {
 	PG_RETURN_INT32(MyTriggerDepth);
+}
+
+/*
+ * If trigger is active at current nesting level
+ */
+static
+bool IsCompositeTriggerActive(void)
+{
+	return (compositeTriggers.triggers != NULL &&
+			compositeTriggers.triggers->triggerLevel == compositeTriggers.triggerLevel);
+}
+
+/*
+ * cancel_prior_composite_stmt_triggers
+ *
+ * For Babelfish (pltsql) triggers, AFTER STATEMENT events are queued into a
+ * separate event list (compositeTriggers.triggers->data.events) instead of the
+ * query_stack, so the query_stack scan in cancel_prior_stmt_triggers() never
+ * sees them. This function applies the same cancellation to the composite
+ * event list: previously queued AFTER STATEMENT events for the given relation +
+ * operation that have not yet fired are marked DONE, preserving the property
+ * that AFTER STATEMENT triggers fire only once even when several FK enforcement
+ * triggers sequentially queue triggers for the same table into the same trigger
+ * query level.
+ *
+ * Unlike the query_stack scan, we cannot stop at the first non-matching event:
+ * the composite list may interleave events for different relations and
+ * operations, so we scan the whole list and skip non-matching entries.
+ */
+static void
+cancel_prior_composite_stmt_triggers(Oid relid, int tgevent)
+{
+	AfterTriggerEvent event;
+	AfterTriggerEventChunk *chunk;
+
+	/* Nothing to do unless a composite (pltsql) trigger is active */
+	if (!IsCompositeTriggerActive())
+		return;
+
+	for_each_event_chunk(event, chunk, compositeTriggers.triggers->data.events)
+	{
+		AfterTriggerShared evtshared = GetTriggerSharedData(event);
+
+		if (evtshared->ats_relid != relid)
+			continue;
+		if ((evtshared->ats_event & TRIGGER_EVENT_OPMASK) != tgevent)
+			continue;
+		if (!TRIGGER_FIRED_FOR_STATEMENT(evtshared->ats_event))
+			continue;
+		if (!TRIGGER_FIRED_AFTER(evtshared->ats_event))
+			continue;
+		if (event->ate_flags & AFTER_TRIGGER_DONE)
+			continue;
+
+		/* Mark it DONE so it won't fire again */
+		event->ate_flags &= ~AFTER_TRIGGER_IN_PROGRESS;
+		event->ate_flags |= AFTER_TRIGGER_DONE;
+	}
+}
+
+/*
+ * FreeTriggerTable - return true if trigger tables should be cleaned up at this level.
+ */
+static
+bool FreeTriggerTable(int query_depth)
+{
+	return (!IsCompositeTriggerActive() || compositeTriggers.triggers->query_depth != query_depth);
+}
+
+
+/*
+ * Create a new entry for trigger data at current
+ * nesting level if not present already
+ */
+static
+void AddCompositeTriggerLevelData(void)
+{
+	/* Check if this trigger is being added as part of any of postgres' function, procedure or trigger in the stack */
+	if (check_pltsql_support_tsql_transactions_hook && !(*check_pltsql_support_tsql_transactions_hook)())
+	{
+		ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("T-SQL trigger can not be executed from PostgreSQL function, procedure or trigger.")));
+	}
+	if (compositeTriggers.triggers == NULL || compositeTriggers.triggers->triggerLevel < compositeTriggers.triggerLevel)
+	{
+		CompositeTriggerData *triggers = palloc0(sizeof(CompositeTriggerData));
+		triggers->triggerLevel = compositeTriggers.triggerLevel;
+		triggers->next = compositeTriggers.triggers;
+		triggers->xactSubxid = GetCurrentSubTransactionId();
+		triggers->cleanupReq = true;
+		triggers->query_depth = afterTriggers.query_depth;
+		compositeTriggers.triggers = triggers;
+	}
+}
+
+/*
+ * Open new nesting level for trigger from TSQL executor
+ */
+void BeginCompositeTriggers(MemoryContext curCxt)
+{
+	compositeTriggers.triggerLevel++;
+	compositeTriggers.curCxt = curCxt;
+}
+
+bool TsqlRecuresiveCheck(ResultRelInfo *resultRelInfo){
+	if (TriggerRecuresiveCheck_hook)
+		return TriggerRecuresiveCheck_hook(resultRelInfo);
+	else return false;
+}
+
+/*
+ * End current nesting level for trigger from TSQL executor
+ * If there is trigger data at current level, fire all trigger
+ * events and do cleanup
+ */
+void EndCompositeTriggers(bool error)
+{
+	if (IsCompositeTriggerActive())
+	{
+		CompositeTriggerData *triggers = compositeTriggers.triggers;
+		/* In case of error, only end the nesting level */
+		if (!error)
+		{
+			AfterTriggerEvent event;
+			AfterTriggerEventChunk *chunk;
+			EState *estate;
+			int before_lxid = MyProc->vxid.lxid;
+			ResourceOwner oldOwner = CurrentResourceOwner;
+
+			/* Mark all triggers as IN PROGRESS, skipping already-cancelled ones */
+			for_each_event_chunk(event, chunk, triggers->data.events)
+			{
+				AfterTriggerShared evtshared = GetTriggerSharedData(event);
+
+				evtshared->ats_firing_id = 0;
+				/*
+				 * Events may already be marked DONE if cancel_prior_stmt_triggers
+				 * cancelled them (e.g., during FK CASCADE where multiple
+				 * statement-level events were queued for the same relation).
+				 * Skip those — they should not fire.
+				 */
+				if (event->ate_flags & AFTER_TRIGGER_DONE)
+					continue;
+				Assert(!(event->ate_flags & AFTER_TRIGGER_IN_PROGRESS));
+				event->ate_flags |= AFTER_TRIGGER_IN_PROGRESS;
+			}
+			/* Fire all triggers events, deferred is not supported */
+			estate = CreateExecutorState();
+			if (!afterTriggerInvokeEvents(&triggers->data.events, 0, estate, false))
+				Assert(false);
+			CurrentResourceOwner = oldOwner;
+
+			/* In case of transactional event, skip cleanup */
+			if (before_lxid == MyProc->vxid.lxid && triggers->cleanupReq)
+				ExecCloseResultRelations(estate);
+			ExecResetTupleTable(estate->es_tupleTable, false);
+			FreeExecutorState(estate);
+		}
+		compositeTriggers.triggers = triggers->next;
+		AfterTriggerFreeQuery(&triggers->data, true);
+
+		/*
+		 * In case of error, EndCompositeTriggers() is being invoked before 
+		 * AfterTriggerEndSubXact(). So, This will cleanup AfterTriggersTableData 
+		 * recorded in compositeTriggers. But reference to the AfterTriggersTableData 
+		 * is also maintained by PG trigger which in turn would have stale reference.
+		 * So, setting reference to AfterTriggersTableData to the NIL explicitly here 
+		 * to avoid seg fault issues.
+		 */ 
+		if (afterTriggers.query_depth < afterTriggers.maxquerydepth && afterTriggers.query_depth >= triggers->query_depth)
+			afterTriggers.query_stack[triggers->query_depth].tables = NIL;
+
+		pfree(triggers);
+	}
+	compositeTriggers.triggerLevel--;
+}
+
+/*
+ * Find if the trigger is TSQL or PG type
+ */
+static
+bool IsCompositeTrigger(Oid fn_oid, List *fn_name)
+{
+	bool	isComposite = false;
+	Oid		pltsql_lang_oid = InvalidOid;
+	Oid		pltsql_validator_oid = InvalidOid;
+
+	if (get_func_language_oids_hook)
+		get_func_language_oids_hook(&pltsql_lang_oid, &pltsql_validator_oid);
+
+	if (pltsql_lang_oid != InvalidOid)
+	{
+		HeapTuple	tuple;
+		Form_pg_proc procedureStruct;
+		/* If function oid is invalid, get it using function name */
+		if (!OidIsValid(fn_oid) && fn_name != NULL)
+		{
+			fn_oid = LookupFuncName(fn_name, 0, NULL, false);
+		}
+		tuple = SearchSysCache1(PROCOID, fn_oid);
+		if (!HeapTupleIsValid(tuple))
+			elog(ERROR, "cache lookup failed for trigger %u", fn_oid);
+		procedureStruct = (Form_pg_proc) GETSTRUCT(tuple);
+
+		if ((procedureStruct->prolang == pltsql_lang_oid) || (procedureStruct->prolang == pltsql_validator_oid))
+			isComposite = true;
+
+		ReleaseSysCache(tuple);
+
+	}
+	return isComposite;
 }
 
 /*

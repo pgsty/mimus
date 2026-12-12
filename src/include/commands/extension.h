@@ -56,5 +56,6 @@ extern Oid	get_function_sibling_type(Oid funcoid, const char *typname);
 
 extern ObjectAddress AlterExtensionNamespace(const char *extensionName, const char *newschema,
 											 Oid *oldschema);
+extern void extension_config_remove_wrapper(Oid extensionoid, Oid tableoid);
 
 #endif							/* EXTENSION_H */

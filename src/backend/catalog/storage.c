@@ -27,6 +27,7 @@
 #include "catalog/storage.h"
 #include "catalog/storage_xlog.h"
 #include "miscadmin.h"
+#include "parser/parser.h"      /* sql_dialect */
 #include "pgstat.h"
 #include "storage/bulk_write.h"
 #include "storage/freespace.h"
@@ -34,6 +35,7 @@
 #include "storage/smgr.h"
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
+#include "utils/queryenvironment.h"
 #include "utils/rel.h"
 
 /* GUC variables */
@@ -228,6 +230,32 @@ RelationDropStorage(Relation rel)
 	pending->nestLevel = GetCurrentTransactionNestLevel();
 	pending->next = pendingDeletes;
 	pendingDeletes = pending;
+
+	/*
+	 * BBF Table Variables were not registered in pendingDeletes in RelationCreateStorage().
+	 * This allows us to skip files from being unlinked automatically during AbortTransaction().
+	 * However, we need to unlink the files on explicit DROP TABLE command regardless
+	 * if the transaction state is committing or aborting.
+	 */
+	if (IsTsqlTableVariable(rel))
+	{
+		if (unlikely(rel->rd_backend == INVALID_PROC_NUMBER))
+		{
+			/* logging the relation */
+			elog(WARNING, "rd_id = %d, rd_backend = %d, oid = %d, relfilenode = %d, relname = %s, relnamespace = %d", 
+				rel->rd_id, rel->rd_backend, rel->rd_rel->oid, rel->rd_rel->relfilenode, rel->rd_rel->relname.data, rel->rd_rel->relnamespace);
+			/* proceeding to kill the backend as continuing from this point might lead to deletion of unintended rels */
+			elog(FATAL, "Table variable has an invalid backend id which might lead the engine to think this is a permanent relation.");
+		}
+		pending = (PendingRelDelete *)
+		MemoryContextAlloc(TopMemoryContext, sizeof(PendingRelDelete));
+		pending->rlocator = rel->rd_locator;
+		pending->procNumber = rel->rd_backend;
+		pending->atCommit = false;
+		pending->nestLevel = GetCurrentTransactionNestLevel();
+		pending->next = pendingDeletes;
+		pendingDeletes = pending;
+	}
 
 	/*
 	 * NOTE: if the relation was created in this transaction, it will now be

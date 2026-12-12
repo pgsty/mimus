@@ -46,4 +46,19 @@ extern RelFileNumber GetNewRelFileNumber(Oid reltablespace,
 										 Relation pg_class,
 										 char relpersistence);
 
+typedef Oid (*GetNewTempObjectId_hook_type) (void);
+extern GetNewTempObjectId_hook_type GetNewTempObjectId_hook;
+
+typedef Oid (*GetNewTempOidWithIndex_hook_type) (Relation relation, Oid indexId, AttrNumber oidcolumn);
+extern GetNewTempOidWithIndex_hook_type GetNewTempOidWithIndex_hook;
+
+typedef bool (*IsExtendedCatalogHookType) (Oid relationId);
+extern PGDLLEXPORT IsExtendedCatalogHookType IsExtendedCatalogHook;
+
+typedef bool (*IsToastRelationHookType) (Relation relation);
+extern PGDLLEXPORT IsToastRelationHookType IsToastRelationHook;
+
+typedef bool (*IsToastClassHookType) (Form_pg_class pg_class_tup);
+extern PGDLLEXPORT IsToastClassHookType IsToastClassHook;
+
 #endif							/* CATALOG_H */

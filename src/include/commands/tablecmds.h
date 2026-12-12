@@ -20,6 +20,7 @@
 #include "nodes/parsenodes.h"
 #include "storage/lockdefs.h"
 #include "utils/relcache.h"
+#include "parser/parse_node.h"
 
 typedef struct AlterTableUtilityContext AlterTableUtilityContext;	/* avoid including
 																	 * tcop/utility.h here */
@@ -56,6 +57,7 @@ extern void AlterRelationNamespaceInternal(Relation classRel, Oid relOid,
 										   bool hasDependEntry,
 										   ObjectAddresses *objsMoved);
 
+extern bool TableIsInUse(Relation rel);
 extern void CheckTableNotInUse(Relation rel, const char *stmt);
 
 extern void ExecuteTruncate(TruncateStmt *stmt);
@@ -107,5 +109,21 @@ extern void RangeVarCallbackOwnsRelation(const RangeVar *relation,
 										 Oid relId, Oid oldRelId, void *arg);
 extern bool PartConstraintImpliedByRelConstraint(Relation scanrel,
 												 List *partConstraint);
+
+typedef void (*InvokePreDropColumnHook_type) (Relation rel, AttrNumber attnum);
+extern PGDLLEXPORT InvokePreDropColumnHook_type InvokePreDropColumnHook;
+
+typedef void (*InvokePreAddConstraintsHook_type) (Relation rel, ParseState *pstate,
+												  List *newColDefaults);
+extern PGDLLEXPORT InvokePreAddConstraintsHook_type InvokePreAddConstraintsHook;
+typedef bool (*check_extended_attoptions_hook_type) (Node *options);
+extern PGDLLEXPORT check_extended_attoptions_hook_type check_extended_attoptions_hook;
+
+typedef int (*find_attr_by_name_from_column_def_list_hook_type) (
+	const char *attributeName, const List *schema);
+extern PGDLLEXPORT find_attr_by_name_from_column_def_list_hook_type
+	find_attr_by_name_from_column_def_list_hook;
+
+extern bool IsBabelfishDumpRestore(void);
 
 #endif							/* TABLECMDS_H */

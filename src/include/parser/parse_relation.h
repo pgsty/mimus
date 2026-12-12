@@ -130,4 +130,9 @@ extern const NameData *attnumAttName(Relation rd, int attid);
 extern Oid	attnumTypeId(Relation rd, int attid);
 extern Oid	attnumCollationId(Relation rd, int attid);
 
+typedef int (*find_attr_by_name_from_relation_hook_type) (
+	Relation rd, const char *attname, bool sysColOK);
+extern PGDLLEXPORT find_attr_by_name_from_relation_hook_type
+	find_attr_by_name_from_relation_hook;
+
 #endif							/* PARSE_RELATION_H */

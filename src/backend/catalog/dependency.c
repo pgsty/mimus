@@ -16,6 +16,7 @@
 
 #include "access/genam.h"
 #include "access/htup_details.h"
+#include "access/relation.h"
 #include "access/table.h"
 #include "access/xact.h"
 #include "catalog/catalog.h"
@@ -74,6 +75,7 @@
 #include "commands/publicationcmds.h"
 #include "commands/seclabel.h"
 #include "commands/sequence.h"
+#include "commands/tablecmds.h"
 #include "commands/trigger.h"
 #include "commands/typecmds.h"
 #include "funcapi.h"
@@ -84,6 +86,7 @@
 #include "storage/lmgr.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
+#include "utils/rel.h"
 #include "utils/syscache.h"
 
 
@@ -321,6 +324,31 @@ performDeletion(const ObjectAddress *object,
 }
 
 /*
+ * A private T-SQL scope can outlive its name if a portal still holds
+ * one of its relations. Inspect the locked dependency closure before
+ * touching any catalog, so its owner can retry after portal cleanup.
+ */
+static bool
+deletionTargetsInUse(const ObjectAddresses *objects)
+{
+	for (int i = 0; i < objects->numrefs; i++)
+	{
+		const ObjectAddress *obj = &objects->refs[i];
+		Relation	rel;
+		bool		busy;
+
+		if (obj->classId != RelationRelationId || obj->objectSubId != 0)
+			continue;
+		rel = relation_open(obj->objectId, NoLock);
+		busy = TableIsInUse(rel);
+		relation_close(rel, NoLock);
+		if (busy)
+			return true;
+	}
+	return false;
+}
+
+/*
  * performMultipleDeletions: Similar to performDeletion, but act on multiple
  * objects at once.
  *
@@ -387,8 +415,8 @@ performMultipleDeletions(const ObjectAddresses *objects,
 						   flags,
 						   (objects->numrefs == 1 ? objects->refs : NULL));
 
-	/* do the deed */
-	deleteObjectsInList(targetObjects, &depRel, flags);
+	if (!(flags & PERFORM_DELETION_ENR_SCOPE) || !deletionTargetsInUse(targetObjects))
+		deleteObjectsInList(targetObjects, &depRel, flags);
 
 	/* And clean up */
 	free_object_addresses(targetObjects);
@@ -1326,7 +1354,10 @@ deleteOneObject(const ObjectAddress *object, Relation *depRel, int flags)
 
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
-		CatalogTupleDelete(*depRel, &tup->t_self);
+		if (scan->enr)
+			ENRDropTuple(*depRel, tup);
+		else
+			CatalogTupleDelete(*depRel, &tup->t_self);
 	}
 
 	systable_endscan(scan);
@@ -1351,6 +1382,15 @@ deleteOneObject(const ObjectAddress *object, Relation *depRel, int flags)
 	DeleteInitPrivs(object);
 
 	/*
+	 * If objectSubId != 0, then this is a column. There are no ENR entries
+	 * for individual columns, so skip ENRDropEntry in this case (or else we
+	 * will delete the entire table instead of just the column). Note that this
+	 * is a no-op if the objectId is not found from ENR.
+	 */
+	if (object->objectSubId == 0)
+		ENRDropEntry(object->objectId);
+
+	/*
 	 * CommandCounterIncrement here to ensure that preceding changes are all
 	 * visible to the next deletion step.
 	 */
@@ -1372,6 +1412,10 @@ doDeletion(const ObjectAddress *object, int flags)
 		case RelationRelationId:
 			{
 				char		relKind = get_rel_relkind(object->objectId);
+
+				if (flags & PERFORM_DELETION_SKIP_ENR &&
+						!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(object->objectId)))
+					break;
 
 				if (relKind == RELKIND_INDEX ||
 					relKind == RELKIND_PARTITIONED_INDEX)
@@ -1405,11 +1449,15 @@ doDeletion(const ObjectAddress *object, int flags)
 			break;
 
 		case TypeRelationId:
-			RemoveTypeById(object->objectId);
+			if ((flags & PERFORM_DELETION_SKIP_ENR) == 0 ||
+					SearchSysCacheExists1(TYPEOID, ObjectIdGetDatum(object->objectId)))
+				RemoveTypeById(object->objectId);
 			break;
 
 		case ConstraintRelationId:
-			RemoveConstraintById(object->objectId);
+			if ((flags & PERFORM_DELETION_SKIP_ENR) == 0 ||
+					SearchSysCacheExists1(CONSTROID, ObjectIdGetDatum(object->objectId)))
+				RemoveConstraintById(object->objectId);
 			break;
 
 		case AttrDefaultRelationId:
@@ -1433,7 +1481,9 @@ doDeletion(const ObjectAddress *object, int flags)
 			break;
 
 		case StatisticExtRelationId:
-			RemoveStatisticsById(object->objectId);
+			if ((flags & PERFORM_DELETION_SKIP_ENR) == 0 ||
+					SearchSysCacheExists1(STATEXTOID, ObjectIdGetDatum(object->objectId)))
+				RemoveStatisticsById(object->objectId);
 			break;
 
 		case TSConfigRelationId:

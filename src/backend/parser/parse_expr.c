@@ -16,6 +16,7 @@
 #include "postgres.h"
 
 #include "access/htup_details.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_type.h"
 #include "miscadmin.h"
@@ -33,10 +34,12 @@
 #include "parser/parse_relation.h"
 #include "parser/parse_target.h"
 #include "parser/parse_type.h"
+#include "parser/parser.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
+#include "utils/rel.h"
 #include "utils/timestamp.h"
 #include "utils/typcache.h"
 #include "utils/xml.h"
@@ -108,7 +111,12 @@ static Expr *make_distinct_op(ParseState *pstate, List *opname,
 							  Node *ltree, Node *rtree, int location);
 static Node *make_nulltest_from_distinct(ParseState *pstate,
 										 A_Expr *distincta, Node *arg);
+static List *ExpandChecksumStar(ParseState *pstate, FuncCall *fn, int location);
 
+lookup_param_hook_type lookup_param_hook = NULL;
+handle_constant_literals_hook_type handle_constant_literals_hook = NULL;
+set_common_typmod_case_expr_hook_type set_common_typmod_case_expr_hook = NULL;
+post_transform_expr_recurse_hook_type post_transform_expr_recurse_hook = NULL;
 
 /*
  * transformExpr -
@@ -379,6 +387,9 @@ transformExprRecurse(ParseState *pstate, Node *expr)
 			break;
 	}
 
+	if (post_transform_expr_recurse_hook)
+		result = (*post_transform_expr_recurse_hook)(pstate, result);
+
 	return result;
 }
 
@@ -515,6 +526,7 @@ transformColumnRef(ParseState *pstate, ColumnRef *cref)
 	char	   *colname = NULL;
 	ParseNamespaceItem *nsitem;
 	int			levels_up;
+	bool 		transformCols = false;
 	enum
 	{
 		CRERR_NO_COLUMN,
@@ -601,6 +613,9 @@ transformColumnRef(ParseState *pstate, ColumnRef *cref)
 				 errmsg_internal("%s", err),
 				 parser_errposition(pstate, cref->location)));
 
+	if (lookup_param_hook && (node = (*lookup_param_hook)(pstate, cref)) != NULL)
+		return node;
+
 	/*
 	 * Give the PreParseColumnRefHook, if any, first shot.  If it returns
 	 * non-null then that's all, folks.
@@ -612,6 +627,42 @@ transformColumnRef(ParseState *pstate, ColumnRef *cref)
 			return node;
 	}
 
+	/* 
+	* Qualify column names with table name. This block of code will only run
+	* when unqialified column refs of WHERE clause in UPDATE statement are being
+	* transformed when OUTPUT clause is present.
+	*/
+	if (get_output_clause_status_hook && list_length(cref->fields) == 1
+	&& sql_dialect == SQL_DIALECT_TSQL)
+		transformCols = (*get_output_clause_status_hook) ();
+
+	if (transformCols && pstate->p_target_relation)
+	{
+		String 		*table_qualifier;
+		Node 		*node_col;
+		Node	    *field1 = (Node *) linitial(cref->fields);
+
+		table_qualifier = makeString(RelationGetRelationName(pstate->p_target_relation));
+
+		Assert(IsA(field1, String));
+		colname = strVal(field1);
+
+		/*
+		 * Try to identify as an unqualified column from the nsitem of the
+		 * target table, levels_up = 0.
+		 */
+		node_col = scanNSItemForColumn(pstate, pstate->p_target_nsitem, 0, colname,
+									   cref->location);
+
+		/* 
+		* Only qualify the column with target table if it belongs to the target 
+		* table. We can avoid mis-qualifying columns of non-target tables this way.
+		* Since ambiguous columns are checked for already, we do not care about
+		* columns belonging to other tables at this point.
+		*/
+		if (node_col)
+			cref->fields = lcons(table_qualifier, cref->fields);
+	}
 	/*----------
 	 * The allowed syntaxes are:
 	 *
@@ -879,6 +930,14 @@ transformColumnRef(ParseState *pstate, ColumnRef *cref)
 		}
 	}
 
+	if (pstate->p_column_ref_overwrite_hook && sql_dialect == SQL_DIALECT_TSQL)
+	{
+		Node *hookresult = pstate->p_column_ref_overwrite_hook(pstate, cref, node);
+
+		if (hookresult)
+			node = hookresult;
+	}
+
 	return node;
 }
 
@@ -919,6 +978,44 @@ exprIsNullConstant(Node *arg)
 	return false;
 }
 
+/*
+ * Helper function for replacing certain calls to scope_identity with
+ * babelfish_get_last_identity, only when using TSQL.
+ * 
+ * Fixes an issue where if scope_identity is compared to an identity index.
+ * scope_identity returns a numeric type, and needs to be rewritten to the
+ * underlying function that returns an int type so the index is used.
+ */
+static void
+bbf_rewrite_function_call(ParseState *pstate, Node **lexpr, Node **rexpr)
+{
+	FuncExpr  *func_expr = (FuncExpr *) (*rexpr);
+	char      *func_name = get_func_name(func_expr->funcid);
+
+	if (sql_dialect != SQL_DIALECT_TSQL)
+		return;
+	if (!(*lexpr) || !(*rexpr))
+		return;
+
+	if (IsA(*rexpr, FuncExpr) && strcmp(func_name, "like_escape") == 0)
+	{
+		if(list_length(func_expr->args) == 2)
+		{
+			Node *node = lsecond(func_expr->args);
+			if (IsA(node, Const) && ((Const *)(node))->constisnull)
+			{
+				/*
+				 * This condition handles like escape null query,
+				 * only when using TSQL.
+				 */
+				*rexpr = (Node *) (lfirst(list_head(func_expr->args)));
+				return;
+			}
+		}
+	}
+	return;
+}
+
 static Node *
 transformAExprOp(ParseState *pstate, A_Expr *a)
 {
@@ -935,13 +1032,21 @@ transformAExprOp(ParseState *pstate, A_Expr *a)
 	 */
 	if (Transform_null_equals &&
 		list_length(a->name) == 1 &&
-		strcmp(strVal(linitial(a->name)), "=") == 0 &&
+		(strcmp(strVal(linitial(a->name)), "=") == 0 ||
+		 /* If we're in tsql dialect, Extend Transform_null_equals to transform
+		  * "foo <> NULL" and "NULL <> foo" to "IS NOT NULL " */
+		 (sql_dialect == SQL_DIALECT_TSQL &&
+		  (strcmp(strVal(linitial(a->name)), "<>") == 0 ||
+		   strcmp(strVal(linitial(a->name)), "!=") == 0))) &&
 		(exprIsNullConstant(lexpr) || exprIsNullConstant(rexpr)) &&
 		(!IsA(lexpr, CaseTestExpr) && !IsA(rexpr, CaseTestExpr)))
 	{
 		NullTest   *n = makeNode(NullTest);
 
-		n->nulltesttype = IS_NULL;
+		if(strcmp(strVal(linitial(a->name)), "=") == 0)
+			n->nulltesttype = IS_NULL;
+		else
+			n->nulltesttype = IS_NOT_NULL;
 		n->location = a->location;
 
 		if (exprIsNullConstant(lexpr))
@@ -988,6 +1093,9 @@ transformAExprOp(ParseState *pstate, A_Expr *a)
 
 		lexpr = transformExprRecurse(pstate, lexpr);
 		rexpr = transformExprRecurse(pstate, rexpr);
+
+		/* So that where clauses with scope_identity use an index */
+		bbf_rewrite_function_call(pstate, &lexpr, &rexpr);
 
 		result = (Node *) make_op(pstate,
 								  a->name,
@@ -1452,13 +1560,25 @@ transformFuncCall(ParseState *pstate, FuncCall *fn)
 	Node	   *last_srf = pstate->p_last_srf;
 	List	   *targs;
 	ListCell   *args;
+	char	   *schemaname;
+	char	   *functionname;
 
 	/* Transform the list of arguments ... */
 	targs = NIL;
 	foreach(args, fn->args)
 	{
-		targs = lappend(targs, transformExprRecurse(pstate,
+		if (sql_dialect == SQL_DIALECT_TSQL && nodeTag((Node*)lfirst(args)) == T_SetToDefault)
+		{
+			// For Tsql Default in function call, we set it to UNKNOWN in parser stage
+			// In analyzer it'll use other types to detect the right func candidate
+			((SetToDefault *)lfirst(args))->typeId = UNKNOWNOID;
+			targs = lappend(targs, (Node *) lfirst(args));
+		}
+		else
+		{
+			targs = lappend(targs, transformExprRecurse(pstate,
 													(Node *) lfirst(args)));
+		}
 	}
 
 	/*
@@ -1479,6 +1599,22 @@ transformFuncCall(ParseState *pstate, FuncCall *fn)
 			targs = lappend(targs, transformExpr(pstate, arg->node,
 												 EXPR_KIND_ORDER_BY));
 		}
+	}
+        
+      DeconstructQualifiedName(fn->funcname, &schemaname, &functionname);
+
+      /* Firstly, we check whether the schema name is null or 'sys'.
+       * When the function name is checksum, we check if the argument is '*',
+       * if yes, then we traverse the table and get the column names from the
+       * table. We replace the argument '*' with the list of column names.
+       */
+
+      if (!schemaname || (strlen(schemaname) == 3 && strncmp(schemaname, "sys", 3) == 0))
+	{
+        if (strlen(functionname) == 8 &&
+            strncmp(functionname, "checksum", 8) == 0 &&
+                fn->agg_star == true)
+            targs = ExpandChecksumStar(pstate, fn, fn->location);
 	}
 
 	/* ... and hand off to ParseFuncOrColumn */
@@ -1775,6 +1911,10 @@ transformCaseExpr(ParseState *pstate, CaseExpr *c)
 									exprLocation(pstate->p_last_srf))));
 
 	newc->location = c->location;
+
+	/* Following hook will be used to set the typmod of all the CASE Branches. */
+	if (sql_dialect == SQL_DIALECT_TSQL && set_common_typmod_case_expr_hook)
+		(*set_common_typmod_case_expr_hook)(pstate, resultexprs, newc);
 
 	return (Node *) newc;
 }
@@ -2241,7 +2381,12 @@ transformCoalesceExpr(ParseState *pstate, CoalesceExpr *c)
 		newargs = lappend(newargs, newe);
 	}
 
-	newc->coalescetype = select_common_type(pstate, newargs, "COALESCE", NULL);
+	if (sql_dialect == SQL_DIALECT_TSQL && select_common_type_hook && c->tsql_is_null)
+		newc->coalescetype = select_common_type(pstate, newargs, "ISNULL", NULL);
+	else if(sql_dialect == SQL_DIALECT_TSQL && select_common_type_hook)
+		newc->coalescetype = select_common_type(pstate, newargs, "TSQL_COALESCE", NULL);
+	else
+		newc->coalescetype = select_common_type(pstate, newargs, "COALESCE", NULL);
 	/* coalescecollid will be set by parse_collate.c */
 
 	/* Convert arguments if necessary */
@@ -2250,9 +2395,31 @@ transformCoalesceExpr(ParseState *pstate, CoalesceExpr *c)
 		Node	   *e = (Node *) lfirst(args);
 		Node	   *newe;
 
+		/*
+		 *	T-SQL treats constant string literals as VARCHAR. Hence,
+		 *	coercing into VARCHAR before coercing it to the common type.
+		 */
+		if (sql_dialect == SQL_DIALECT_TSQL && !c->tsql_is_null && handle_constant_literals_hook)
+		{
+			e = (*handle_constant_literals_hook)(pstate, e);
+		}
+
 		newe = coerce_to_common_type(pstate, e,
 									 newc->coalescetype,
 									 "COALESCE");
+
+		/*
+		 * If we get a RelabelType node, we would need to adjust its typmod
+		 * as coerce_to_common_type function does not do length-coercion.
+		 * This is required when coercing a domain to its base type and since
+		 * domains are allowed to have typmod in TSQL mode, we should preserve
+		 * the typmod in this case.
+		 */
+		if (sql_dialect == SQL_DIALECT_TSQL && IsA(newe, RelabelType))
+		{
+			if (exprTypmod(newe) != exprTypmod(e))
+				((RelabelType *)newe)->resulttypmod = exprTypmod(e);
+		}
 		newcoercedargs = lappend(newcoercedargs, newe);
 	}
 
@@ -2269,6 +2436,7 @@ transformCoalesceExpr(ParseState *pstate, CoalesceExpr *c)
 
 	newc->args = newcoercedargs;
 	newc->location = c->location;
+	newc->tsql_is_null = c->tsql_is_null;
 	return (Node *) newc;
 }
 
@@ -2725,6 +2893,9 @@ transformTypeCast(ParseState *pstate, TypeCast *tc)
 	/* Look up the type name first */
 	typenameTypeIdAndMod(pstate, tc->typeName, &targetType, &targetTypmod);
 
+	if (sql_dialect == SQL_DIALECT_TSQL && check_or_set_default_typmod_hook)
+		(*check_or_set_default_typmod_hook)(tc->typeName, &targetTypmod, true);
+
 	/*
 	 * If the subject of the typecast is an ARRAY[] construct and the target
 	 * type is an array type, we invoke transformArrayExpr() directly so that
@@ -2786,6 +2957,9 @@ transformTypeCast(ParseState *pstate, TypeCast *tc)
 						format_type_be(inputType),
 						format_type_be(targetType)),
 				 parser_coercion_errposition(pstate, location, expr)));
+
+	if (handle_type_and_collation_hook)
+		handle_type_and_collation_hook(result, targetType, InvalidOid);
 
 	return result;
 }
@@ -3239,6 +3413,21 @@ ParseExprKindName(ParseExprKind exprKind)
 			 */
 	}
 	return "unrecognized expression kind";
+}
+
+// Expands checksum(*) to checksum(c1, c2, ...)
+List *
+ExpandChecksumStar(ParseState *pstate, FuncCall *fn, int location)
+{
+        List      *target = NIL;
+        ListCell   *lc;
+        foreach(lc, pstate->p_namespace)
+        {
+                ParseNamespaceItem *nsitem = (ParseNamespaceItem *) lfirst(lc);
+                target = list_concat(target, expandNSItemVars(pstate, nsitem, 0, location, NULL));
+        }
+        fn->agg_star = false;
+        return target;
 }
 
 /*

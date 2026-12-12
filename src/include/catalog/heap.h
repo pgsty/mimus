@@ -31,6 +31,7 @@ typedef struct RawColumnDefault
 	AttrNumber	attnum;			/* attribute to attach default to */
 	Node	   *raw_default;	/* default value (untransformed parse tree) */
 	char		generated;		/* attgenerated setting */
+	bool		hasCollClause;	/* true if column has explicit COLLATE clause */
 } RawColumnDefault;
 
 typedef struct CookedConstraint
@@ -163,6 +164,8 @@ extern void CheckAttributeType(const char *attname,
 							   List *containing_rowtypes,
 							   int flags);
 
+extern bool CheckTempTableHasDependencies(TupleDesc tupdesc);
+
 /* pg_partitioned_table catalog manipulation functions */
 extern void StorePartitionKey(Relation rel,
 							  char strategy,
@@ -174,5 +177,12 @@ extern void StorePartitionKey(Relation rel,
 extern void RemovePartitionKeyByRelId(Oid relid);
 extern void StorePartitionBound(Relation rel, Relation parent,
 								PartitionBoundSpec *bound);
+
+/* Hook for plugins to transform executable expressions in check constraint clause */
+typedef Node* (*transform_check_constraint_expr_hook_type) (Node *node);
+extern PGDLLEXPORT transform_check_constraint_expr_hook_type transform_check_constraint_expr_hook;
+
+typedef void (*drop_relation_refcnt_hook_type) (Relation rel);
+extern PGDLLEXPORT drop_relation_refcnt_hook_type drop_relation_refcnt_hook;
 
 #endif							/* HEAP_H */

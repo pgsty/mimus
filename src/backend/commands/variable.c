@@ -33,6 +33,7 @@
 #include "utils/acl.h"
 #include "utils/backend_status.h"
 #include "utils/datetime.h"
+#include "utils/guc.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc_hooks.h"
 #include "utils/snapmgr.h"
@@ -40,6 +41,11 @@
 #include "utils/timestamp.h"
 #include "utils/tzparser.h"
 #include "utils/varlena.h"
+
+/*
+ * Hooks for function calls
+ */
+PGDLLIMPORT guc_newval_hook_type guc_newval_hook = NULL;
 
 /*
  * DATESTYLE
@@ -571,6 +577,24 @@ check_transaction_read_only(bool *newval, void **extra, GucSource source)
 	}
 
 	return true;
+}
+
+/*
+ * Babelfish-specific hooks
+ */
+
+void
+assign_lock_timeout(int newval, void *extra)
+{
+	if (guc_newval_hook)
+		(*guc_newval_hook)("lock_timeout", false, NULL, newval);
+}
+
+void
+assign_default_transaction_isolation(int newval, void *extra)
+{
+	if (guc_newval_hook)
+		(*guc_newval_hook)("default_transaction_isolation", false, NULL, newval);
 }
 
 /*

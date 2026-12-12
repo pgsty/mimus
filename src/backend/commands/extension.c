@@ -3407,6 +3407,18 @@ extension_config_remove(Oid extensionoid, Oid tableoid)
 }
 
 /*
+ * It's simply a wrapper of extension_config_remove function so that
+ * it can be used by the extensions.
+ * We should remove this wrapper when community exposes extension_config_remove
+ * as a SQL function or makes it non-static.
+ */
+void
+extension_config_remove_wrapper(Oid extensionoid, Oid tableoid)
+{
+	extension_config_remove(extensionoid, tableoid);
+}
+
+/*
  * Execute ALTER EXTENSION SET SCHEMA
  */
 ObjectAddress

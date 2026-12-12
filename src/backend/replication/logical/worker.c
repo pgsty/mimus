@@ -254,10 +254,12 @@
 #include "access/tupconvert.h"
 #include "access/twophase.h"
 #include "access/xact.h"
+#include "commands/extension.h"
 #include "catalog/indexing.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_subscription.h"
 #include "catalog/pg_subscription_rel.h"
+#include "commands/copy.h"
 #include "commands/subscriptioncmds.h"
 #include "commands/tablecmds.h"
 #include "commands/trigger.h"
@@ -272,6 +274,7 @@
 #include "postmaster/bgworker.h"
 #include "postmaster/interrupt.h"
 #include "postmaster/walwriter.h"
+#include "replication/logical.h"
 #include "replication/conflict.h"
 #include "replication/logicallauncher.h"
 #include "replication/logicalproto.h"
@@ -303,6 +306,8 @@
 #include "utils/wait_event.h"
 
 #define NAPTIME_PER_CYCLE 1000	/* max sleep time between cycles (1s) */
+
+logicalrep_modify_slot_hook_type logicalrep_modify_slot_hook = NULL;
 
 typedef struct FlushPosition
 {
@@ -2899,6 +2904,15 @@ apply_handle_update(StringInfo s)
 					bms_add_member(target_perminfo->updatedCols,
 								   i + 1 - FirstLowInvalidHeapAttributeNumber);
 		}
+		/* Add TSQL ROWVERSION/TIMESTAMP column to updatedCols */
+		else if (!att->attisdropped && !att->attgenerated &&
+			is_tsql_rowversion_or_timestamp_datatype_hook &&
+			is_tsql_rowversion_or_timestamp_datatype_hook(TupleDescAttr(remoteslot->tts_tupleDescriptor, i)->atttypid))
+		{
+			target_perminfo->updatedCols =
+				bms_add_member(target_perminfo->updatedCols,
+							   i + 1 - FirstLowInvalidHeapAttributeNumber);
+		}
 	}
 
 	/* Build the search tuple. */
@@ -2988,6 +3002,9 @@ apply_handle_update_internal(ApplyExecutionData *edata,
 		/* Process and store remote tuple in the slot */
 		oldctx = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
 		slot_modify_data(remoteslot, localslot, relmapentry, newtup);
+		/* Fill TSQL ROWVERSION/TIMESTAMP column if it exists */
+		if (logicalrep_modify_slot_hook)
+			logicalrep_modify_slot_hook(localrel, estate, remoteslot);
 		MemoryContextSwitchTo(oldctx);
 
 		EvalPlanQualSetSlot(&epqstate, remoteslot);
@@ -3580,6 +3597,9 @@ apply_handle_tuple_routing(ApplyExecutionData *edata,
 				oldctx = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
 				slot_modify_data(remoteslot_part, localslot, part_entry,
 								 newtup);
+				/* Fill TSQL ROWVERSION/TIMESTAMP column if it exists */
+				if (logicalrep_modify_slot_hook)
+					logicalrep_modify_slot_hook(partrel, estate, remoteslot_part);
 				MemoryContextSwitchTo(oldctx);
 
 				EvalPlanQualInit(&epqstate, estate, NULL, NIL, -1, NIL);
@@ -5856,6 +5876,9 @@ run_apply_worker(void)
 void
 InitializeLogRepWorker(void)
 {
+	const char*	pgtsql_library_name = "babelfishpg_tsql";
+	const char*	pgtsql_common_library_name = "babelfishpg_common";
+	
 	/* Run as replica session replication role. */
 	SetConfigOption("session_replication_role", "replica",
 					PGC_SUSET, PGC_S_OVERRIDE);
@@ -5864,6 +5887,21 @@ InitializeLogRepWorker(void)
 	BackgroundWorkerInitializeConnectionByOid(MyLogicalRepWorker->dbid,
 											  MyLogicalRepWorker->userid,
 											  0);
+
+	/* load babelfishpg_tsql library if exists. */
+	StartTransactionCommand();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	if (get_extension_oid(pgtsql_library_name, true) != InvalidOid)
+	{
+		/*
+		 * babelfishpg_tsql extension depends on babelfishpg_common, so
+		 * babelfishpg_common must be loaded first.
+		 */
+		load_libraries(pgtsql_common_library_name, NULL, false);
+		load_libraries(pgtsql_library_name, NULL, false);
+	}
+	PopActiveSnapshot();
+	CommitTransactionCommand();
 
 	/*
 	 * Set always-secure search path, so malicious users can't redirect user

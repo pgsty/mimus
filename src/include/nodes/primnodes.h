@@ -794,6 +794,9 @@ typedef struct FuncExpr
 	List	   *args;
 	/* token location, or -1 if unknown */
 	ParseLoc	location;
+	/* For Babelfish Ownership Chaining support */
+	Oid			parentOwnerId pg_node_attr(equal_ignore, query_jumble_ignore, read_write_ignore, read_as(0));
+	int			insideView pg_node_attr(equal_ignore, query_jumble_ignore, read_write_ignore, read_as(0));
 } FuncExpr;
 
 /*
@@ -1497,6 +1500,8 @@ typedef struct RowCompareExpr
  */
 typedef struct CoalesceExpr
 {
+	pg_node_attr(custom_read_write)
+
 	Expr		xpr;
 	/* type of expression result */
 	Oid			coalescetype pg_node_attr(query_jumble_ignore);
@@ -1504,6 +1509,8 @@ typedef struct CoalesceExpr
 	Oid			coalescecollid pg_node_attr(query_jumble_ignore);
 	/* the arguments */
 	List	   *args;
+	/* whether the calling function is T-SQL ISNULL() */
+	bool		tsql_is_null;
 	/* token location, or -1 if unknown */
 	ParseLoc	location;
 } CoalesceExpr;
@@ -2256,6 +2263,12 @@ typedef struct TargetEntry
 	AttrNumber	resorigcol pg_node_attr(query_jumble_ignore);
 	/* set to true to eliminate the attribute from final target list */
 	bool		resjunk pg_node_attr(query_jumble_ignore);
+
+	/*
+	 * original (untruncated) column name for T-SQL long identifiers (could be
+	 * NULL)
+	 */
+	char	   *resorigname pg_node_attr(equal_ignore, query_jumble_ignore, read_write_ignore, read_as(NULL));
 } TargetEntry;
 
 

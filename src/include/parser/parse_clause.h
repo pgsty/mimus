@@ -51,7 +51,22 @@ extern List *addTargetToSortList(ParseState *pstate, TargetEntry *tle,
 extern Index assignSortGroupRef(TargetEntry *tle, List *tlist);
 extern bool targetIsInSortList(TargetEntry *tle, Oid sortop, List *sortList);
 
+typedef bool (*tle_name_comparison_hook_type)(const char *tlename, const char *identifier);
+extern PGDLLEXPORT tle_name_comparison_hook_type tle_name_comparison_hook;
+
+typedef void (*sortby_nulls_hook_type)(SortGroupClause *sortcl, bool reverse);
+extern PGDLLEXPORT sortby_nulls_hook_type sortby_nulls_hook;
+
+typedef Node* (*optimize_explicit_cast_hook_type)(ParseState *pstate, Node *node);
+extern PGDLLEXPORT optimize_explicit_cast_hook_type optimize_explicit_cast_hook;
 /* functions in parse_jsontable.c */
 extern ParseNamespaceItem *transformJsonTable(ParseState *pstate, JsonTable *jt);
+
+/* Hook for preprocessing OPENXML column definitions before XMLTABLE transformation */
+typedef void (*pre_transform_openxml_columns_hook_type) (ParseState *pstate, RangeTableFunc *rtf);
+extern PGDLLIMPORT pre_transform_openxml_columns_hook_type pre_transform_openxml_columns_hook;
+
+typedef Node *(*resolve_unknwon_literal_hook_type) (ParseState *pstate, Node *expr, Oid *restype);
+extern PGDLLIMPORT resolve_unknwon_literal_hook_type resolve_unknwon_literal_hook;
 
 #endif							/* PARSE_CLAUSE_H */

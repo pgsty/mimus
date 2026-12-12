@@ -30,6 +30,10 @@
  *
  *-------------------------------------------------------------------------
  */
+
+/* Please note that the following line will be replaced with the contents of given file name even if with starting with a comment */
+/*$$include "scan-tsql-prologue-top.l.h"*/
+
 #include "postgres.h"
 
 #include <ctype.h>
@@ -126,6 +130,22 @@ static void addunicode(char32_t c, yyscan_t yyscanner);
 
 #define lexer_errposition()  scanner_errposition(*(yylloc), yyscanner)
 
+
+/* T-SQL specific variables widely used in backend code */
+int sql_dialect = SQL_DIALECT_PG;
+bool pltsql_case_insensitive_identifiers = true;
+
+/* Some extensions, e.g., Babelfish,
+ * may include original PG lexer in addition to their own lexer.
+ * This macro allows to add additional logics only at the beginning of PG lexer.
+ * So you can undef the macro in your own lexer-related extension
+ * to exclude the PG-specific logic.
+ */
+#define PG_YYLEX
+core_yylex_hook_type core_yylex_hook = NULL;
+
+/* Please note that the following line will be replaced with the contents of given file name even if with starting with a comment */
+/*$$include "scan-tsql-prologue.l.h"*/
 %}
 
 %option reentrant
@@ -434,7 +454,25 @@ other			.
  *  Also whitespace (comment) must appear before operator.
  */
 
+/* Please note that the following line will be replaced with the contents of given file name even if with starting with a comment */
+/*$$include "scan-tsql-decl.l"*/
+
 %%
+%{
+#ifdef PG_YYLEX
+	if (sql_dialect == SQL_DIALECT_TSQL && core_yylex_hook)
+	{
+		/* This allows other extensions such as pg_stat_statements
+		 * call TSQL-specific yylex function seamlessly even
+		 * when they just call PG's core_yylex(...).
+		 */
+		return core_yylex_hook(yylval_param, yylloc_param, yyscanner);
+	}
+#endif
+%}
+
+ /* Please note that the following line will be replaced with the contents of given file name even if with starting with a comment */
+ /*$$include "scan-tsql-rule.l"*/
 
 {whitespace}	{
 					/* ignore */
@@ -887,10 +925,14 @@ other			.
 					 * The idea is to lex '=-' as two operators, but not
 					 * to forbid operator names like '?-' that could not be
 					 * sequences of SQL operators.
+					 * Also lexing '=@' as two operators to support tsql
+					 * identifiers like @foo.
 					 */
 					if (nchars > 1 &&
 						(yytext[nchars - 1] == '+' ||
-						 yytext[nchars - 1] == '-'))
+						 yytext[nchars - 1] == '-' ||
+						 (sql_dialect == SQL_DIALECT_TSQL && 
+						  yytext[nchars - 1] == '@')))
 					{
 						int			ic;
 
@@ -913,7 +955,9 @@ other			.
 								nchars--;
 							} while (nchars > 1 &&
 								 (yytext[nchars - 1] == '+' ||
-								  yytext[nchars - 1] == '-'));
+								  yytext[nchars - 1] == '-' ||
+								  (sql_dialect == SQL_DIALECT_TSQL &&
+								   yytext[nchars - 1] == '@')));
 						}
 					}
 
@@ -1057,6 +1101,20 @@ other			.
 					{
 						yylval->keyword = GetScanKeyword(kwnum,
 														 yyextra->keywordlist);
+
+						/* test of BABEL-219 needs special handling of VARCHAR w/o installing pgtsql */
+						if (yyextra->keyword_tokens[kwnum] == VARCHAR ||
+								yyextra->keyword_tokens[kwnum] == NCHAR)
+						{
+							/* Only a keyword in postgres */
+							if (sql_dialect == SQL_DIALECT_TSQL)
+							{
+								ident = downcase_truncate_identifier(yytext, yyleng, true);
+								yylval->str = ident;
+								return IDENT;
+							}
+						}
+
 						return yyextra->keyword_tokens[kwnum];
 					}
 
@@ -1098,6 +1156,8 @@ other			.
 #undef yyleng
 #define yyleng	(((struct yyguts_t *) yyscanner)->yyleng_r)
 
+/* Please note that the following line will be replaced with the contents of given file name even if with starting with a comment */
+/*$$include "scan-tsql-epilogue.l.c"*/
 
 /*
  * scanner_errposition

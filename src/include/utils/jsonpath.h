@@ -289,6 +289,10 @@ extern JsonPathParseResult *parsejsonpath(const char *str, int len,
 extern bool jspConvertRegexFlags(uint32 xflags, int *result,
 								 struct Node *escontext);
 
+
+extern Jsonb *tsql_openjson_with_get_subjsonb(PG_FUNCTION_ARGS);
+extern List *tsql_openjson_with_columnize(Jsonb *jb, char *col_info);
+
 /*
  * Struct for details about external variables passed into jsonpath executor
  */

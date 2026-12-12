@@ -40,6 +40,7 @@
 #include "lib/bloomfilter.h"
 #include "lib/qunique.h"
 #include "miscadmin.h"
+#include "parser/parser.h"
 #include "port/pg_bitutils.h"
 #include "storage/large_object.h"
 #include "utils/acl.h"
@@ -134,6 +135,12 @@ static AclResult pg_role_aclcheck(Oid role_oid, Oid roleid, AclMode mode);
 
 static void RoleMembershipCacheCallback(Datum arg, SysCacheIdentifier cacheid,
 										uint32 hashvalue);
+
+bbf_get_sysadmin_oid_hook_type bbf_get_sysadmin_oid_hook = NULL;
+get_bbf_admin_oid_hook_type get_bbf_admin_oid_hook = NULL;
+pltsql_get_object_owner_hook_type pltsql_get_object_owner_hook = NULL;
+is_bbf_db_ddladmin_operation_hook_type is_bbf_db_ddladmin_operation_hook = NULL;
+bbf_check_member_has_direct_priv_to_grant_role_hook_type bbf_check_member_has_direct_priv_to_grant_role_hook = NULL;
 
 
 /*
@@ -5450,6 +5457,12 @@ is_admin_of_role(Oid member, Oid role)
 	if (member == role)
 		return false;
 
+	if ((bbf_check_member_has_direct_priv_to_grant_role_hook) 
+		&& (*bbf_check_member_has_direct_priv_to_grant_role_hook)(member, role))
+	{
+		return true;
+	}
+
 	(void) roles_is_member_of(member, ROLERECURSE_MEMBERS, role, &admin_role);
 	return OidIsValid(admin_role);
 }
@@ -5496,6 +5509,13 @@ select_best_admin(Oid member, Oid role)
 	/* By policy, a role cannot have WITH ADMIN OPTION on itself. */
 	if (member == role)
 		return InvalidOid;
+
+	if (sql_dialect == SQL_DIALECT_TSQL &&
+		get_bbf_admin_oid_hook  && member == (*get_bbf_admin_oid_hook)() &&
+		GetUserId() == (*get_bbf_admin_oid_hook)())
+	{
+		return member;
+	}
 
 	(void) roles_is_member_of(member, ROLERECURSE_PRIVS, role, &admin_role);
 	return admin_role;
@@ -5569,6 +5589,21 @@ select_best_grantor(const RoleSpec *grantedBy, AclMode privileges,
 		*grantorId = ownerId;
 		*grantOptions = needed_goptions;
 		return;
+	}
+
+	if (bbf_get_sysadmin_oid_hook && roleId == (*bbf_get_sysadmin_oid_hook)())
+	{
+		AclMode		sysadmin_privs;
+
+		sysadmin_privs = aclmask_direct(acl, roleId, ownerId,
+										needed_goptions, ACLMASK_ALL);
+		if (sysadmin_privs == needed_goptions)
+		{
+			/* Found a suitable grantor */
+			*grantorId = roleId;
+			*grantOptions = sysadmin_privs;
+			return;
+		}
 	}
 
 	/*

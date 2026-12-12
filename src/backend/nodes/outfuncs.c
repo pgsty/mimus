@@ -379,6 +379,19 @@ outDatum(StringInfo str, Datum value, int typlen, bool typbyval)
 
 #include "outfuncs.funcs.c"
 
+/* Ordinary COALESCE is also stored in community PG 19 system views. */
+static void
+_outCoalesceExpr(StringInfo str, const CoalesceExpr *node)
+{
+	WRITE_NODE_TYPE("COALESCEEXPR");
+	WRITE_OID_FIELD(coalescetype);
+	WRITE_OID_FIELD(coalescecollid);
+	WRITE_NODE_FIELD(args);
+	if (node->tsql_is_null)
+		WRITE_BOOL_FIELD(tsql_is_null);
+	WRITE_LOCATION_FIELD(location);
+}
+
 /* Keep native stored ON CONFLICT queries byte-compatible with PG19. */
 static void
 _outOnConflictExpr(StringInfo str, const OnConflictExpr *node)
@@ -728,6 +741,13 @@ _outBitString(StringInfo str, const BitString *node)
 }
 
 static void
+_outTSQL_HexString(StringInfo str, const TSQL_HexString *node)
+{
+	/* internal representation already has leading '0x' */
+	appendStringInfoString(str, node->hsval);
+}
+
+static void
 _outA_Const(StringInfo str, const A_Const *node)
 {
 	WRITE_NODE_TYPE("A_CONST");
@@ -769,6 +789,8 @@ outNode(StringInfo str, const void *obj)
 		_outString(str, (const String *) obj);
 	else if (IsA(obj, BitString))
 		_outBitString(str, (const BitString *) obj);
+	else if (IsA(obj, TSQL_HexString))
+		_outTSQL_HexString(str, (const TSQL_HexString *) obj);
 	else if (IsA(obj, Bitmapset))
 		outBitmapset(str, (const Bitmapset *) obj);
 	else

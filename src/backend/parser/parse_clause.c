@@ -46,9 +46,19 @@
 #include "utils/builtins.h"
 #include "utils/catcache.h"
 #include "utils/lsyscache.h"
+#include "utils/queryenvironment.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
 
+tle_name_comparison_hook_type  tle_name_comparison_hook = NULL;
+
+sortby_nulls_hook_type  sortby_nulls_hook = NULL;
+
+optimize_explicit_cast_hook_type optimize_explicit_cast_hook = NULL;
+
+pre_transform_openxml_columns_hook_type pre_transform_openxml_columns_hook = NULL;
+
+resolve_unknwon_literal_hook_type resolve_unknwon_literal_hook = NULL;
 
 static int	extractRemainingColumns(ParseState *pstate,
 									ParseNamespaceColumn *src_nscolumns,
@@ -181,13 +191,15 @@ setTargetTable(ParseState *pstate, RangeVar *relation,
 			   bool inh, bool alsoSource, AclMode requiredPerms)
 {
 	ParseNamespaceItem *nsitem;
+	EphemeralNamedRelationMetadata enrmd;
 
 	/*
 	 * ENRs hide tables of the same name, so we need to check for them first.
 	 * In contrast, CTEs don't hide tables (for this purpose).
 	 */
 	if (relation->schemaname == NULL &&
-		scanNameSpaceForENR(pstate, relation->relname))
+		(enrmd = get_visible_ENR_metadata(pstate->p_queryEnv, relation->relname)) &&
+		enrmd->enrtype != ENR_TSQL_TEMP)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("relation \"%s\" cannot be the target of a modifying statement",
@@ -704,6 +716,13 @@ transformRangeTableFunc(ParseState *pstate, RangeTableFunc *rtf)
 	tf->functype = TFT_XMLTABLE;
 	constructName = "XMLTABLE";
 	docType = XMLOID;
+
+	/*
+	 * Hook to allow extensions to pre-process OPENXML column definitions
+	 * before standard XMLTABLE transformation.
+	 */
+	if (pre_transform_openxml_columns_hook && tf->functype == TFT_XMLTABLE)
+		pre_transform_openxml_columns_hook(pstate, rtf);
 
 	/*
 	 * We make lateral_only names of this level visible, whether or not the
@@ -1865,11 +1884,13 @@ transformWhereClause(ParseState *pstate, Node *clause,
 
 	qual = transformExpr(pstate, clause, exprKind);
 
+	if (optimize_explicit_cast_hook)
+		qual = optimize_explicit_cast_hook(pstate, qual);
+	
 	qual = coerce_to_boolean(pstate, qual, constructName);
 
 	return qual;
 }
-
 
 /*
  * transformLimitClause -
@@ -1909,6 +1930,13 @@ transformLimitClause(ParseState *pstate, Node *clause,
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE),
 				 errmsg("row count cannot be null in FETCH FIRST ... WITH TIES clause")));
+
+	/* TOP (NULL) in TSQL mode should throw error */
+	if (sql_dialect == SQL_DIALECT_TSQL && exprKind == EXPR_KIND_LIMIT &&
+		IsA(clause, A_Const) && castNode(A_Const, clause)->isnull)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE),
+				 errmsg("A TOP or FETCH clause contains an invalid value.")));
 
 	return qual;
 }
@@ -2088,7 +2116,10 @@ findTargetlistEntrySQL92(ParseState *pstate, Node *node, List **tlist,
 				TargetEntry *tle = (TargetEntry *) lfirst(tl);
 
 				if (!tle->resjunk &&
-					strcmp(tle->resname, name) == 0)
+					((!tle_name_comparison_hook &&
+					  strcmp(tle->resname, name) == 0) ||
+					 (tle_name_comparison_hook &&
+					  (*tle_name_comparison_hook)(tle->resname, name))))
 				{
 					if (target_result != NULL)
 					{
@@ -3416,12 +3447,17 @@ addTargetToSortList(ParseState *pstate, TargetEntry *tle,
 	/* if tlist item is an UNKNOWN literal, change it to TEXT */
 	if (restype == UNKNOWNOID)
 	{
-		tle->expr = (Expr *) coerce_type(pstate, (Node *) tle->expr,
-										 restype, TEXTOID, -1,
-										 COERCION_IMPLICIT,
-										 COERCE_IMPLICIT_CAST,
-										 -1);
-		restype = TEXTOID;
+		if (resolve_unknwon_literal_hook)
+			tle->expr = (Expr *) resolve_unknwon_literal_hook(pstate, (Node *) tle->expr, &restype);
+		else
+		{
+			tle->expr = (Expr *) coerce_type(pstate, (Node *) tle->expr,
+											 restype, TEXTOID, -1,
+											 COERCION_IMPLICIT,
+											 COERCE_IMPLICIT_CAST,
+											 -1);
+			restype = TEXTOID;
+		}
 	}
 
 	/*
@@ -3508,6 +3544,10 @@ addTargetToSortList(ParseState *pstate, TargetEntry *tle,
 			case SORTBY_NULLS_DEFAULT:
 				/* NULLS FIRST is default for DESC; other way for ASC */
 				sortcl->nulls_first = reverse;
+				if (sortby_nulls_hook)
+				{
+					sortby_nulls_hook(sortcl, reverse);
+				}
 				break;
 			case SORTBY_NULLS_FIRST:
 				sortcl->nulls_first = true;
@@ -3554,12 +3594,17 @@ addTargetToGroupList(ParseState *pstate, TargetEntry *tle,
 	/* if tlist item is an UNKNOWN literal, change it to TEXT */
 	if (restype == UNKNOWNOID)
 	{
-		tle->expr = (Expr *) coerce_type(pstate, (Node *) tle->expr,
-										 restype, TEXTOID, -1,
-										 COERCION_IMPLICIT,
-										 COERCE_IMPLICIT_CAST,
-										 -1);
-		restype = TEXTOID;
+		if (resolve_unknwon_literal_hook)
+			tle->expr = (Expr *) resolve_unknwon_literal_hook(pstate, (Node *) tle->expr, &restype);
+		else
+		{
+			tle->expr = (Expr *) coerce_type(pstate, (Node *) tle->expr,
+											 restype, TEXTOID, -1,
+											 COERCION_IMPLICIT,
+											 COERCE_IMPLICIT_CAST,
+											 -1);
+			restype = TEXTOID;
+		}
 	}
 
 	/* avoid making duplicate grouplist entries */

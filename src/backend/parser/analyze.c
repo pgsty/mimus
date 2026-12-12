@@ -50,6 +50,7 @@
 #include "parser/parse_relation.h"
 #include "parser/parse_target.h"
 #include "parser/parse_type.h"
+#include "parser/parser.h"
 #include "parser/parsetree.h"
 #include "utils/backend_status.h"
 #include "utils/builtins.h"
@@ -68,6 +69,42 @@ typedef struct SelectStmtPassthrough
 
 /* Hook for plugins to get control at end of parse analysis */
 post_parse_analyze_hook_type post_parse_analyze_hook = NULL;
+
+/* Hook for plugins to get control with raw parse tree */
+pre_parse_analyze_hook_type pre_parse_analyze_hook = NULL;
+
+/* Hook to handle qualifiers in returning list for output clause */
+pre_transform_returning_hook_type pre_transform_returning_hook = NULL;
+
+post_transform_delete_hook_type post_transform_delete_hook = NULL;
+
+/* Hook to modify insert statement in output clause */
+pre_transform_insert_hook_type pre_transform_insert_hook = NULL;
+
+/* Hook to read a global variable with info on output clause */
+get_output_clause_status_hook_type get_output_clause_status_hook = NULL;
+
+/* Hook to perform self-join transformation on UpdateStmt in output clause */
+pre_output_clause_transformation_hook_type pre_output_clause_transformation_hook = NULL;
+
+/* Hook for plugins to get control after an insert row transform */
+post_transform_insert_row_hook_type post_transform_insert_row_hook = NULL;
+
+/* Hook for handle target table before transforming from clause */
+set_target_table_alternative_hook_type set_target_table_alternative_hook = NULL;
+
+/* Hook to save to a namespace stack for handling statements with set ops */
+pre_transform_setop_tree_hook_type pre_transform_setop_tree_hook = NULL;
+
+/* Hook to reset a query's targetlist after modification in pre_transfrom_sort_clause */
+pre_transform_setop_sort_clause_hook_type pre_transform_setop_sort_clause_hook = NULL;
+
+/* Hook to transform TSQL pivot clause in select stmt */
+transform_pivot_clause_hook_type transform_pivot_clause_hook = NULL;
+
+/* Hook to transform TSQL unpivot, top N percent clauses in select stmt */
+transform_tsql_select_stmt_hook_type transform_tsql_select_stmt_hook = NULL;
+
 
 static Query *transformOptionalSelectInto(ParseState *pstate, Node *parseTree);
 static Query *transformDeleteStmt(ParseState *pstate, DeleteStmt *stmt);
@@ -106,6 +143,20 @@ static void transformLockingClause(ParseState *pstate, Query *qry,
 static bool test_raw_expression_coverage(Node *node, void *context);
 #endif
 
+/*
+ * bbf_copy_target_entry_resorigname
+ *
+ * Carry Babelfish's original (untruncated) column name from src to dst when
+ * parse analysis builds a new target list (set operations, recursive CTEs),
+ * so long identifiers are not lost. No-op in the PostgreSQL dialect, where
+ * resorigname is always NULL.
+ */
+static void
+bbf_copy_target_entry_resorigname(TargetEntry *dst, const TargetEntry *src)
+{
+	if (src != NULL && dst != NULL && src->resorigname)
+		dst->resorigname = src->resorigname;
+}
 
 /*
  * parse_analyze_fixedparams
@@ -135,6 +186,9 @@ parse_analyze_fixedparams(RawStmt *parseTree, const char *sourceText,
 		setup_parse_fixed_parameters(pstate, paramTypes, numParams);
 
 	pstate->p_queryEnv = queryEnv;
+
+	if (pre_parse_analyze_hook)
+		(*pre_parse_analyze_hook) (pstate, parseTree);
 
 	query = transformTopLevelStmt(pstate, parseTree);
 
@@ -175,6 +229,9 @@ parse_analyze_varparams(RawStmt *parseTree, const char *sourceText,
 
 	pstate->p_queryEnv = queryEnv;
 
+	if (pre_parse_analyze_hook)
+		(*pre_parse_analyze_hook) (pstate, parseTree);
+
 	query = transformTopLevelStmt(pstate, parseTree);
 
 	/* make sure all is well with parameter types */
@@ -214,6 +271,9 @@ parse_analyze_withcb(RawStmt *parseTree, const char *sourceText,
 	pstate->p_sourcetext = sourceText;
 	pstate->p_queryEnv = queryEnv;
 	(*parserSetup) (pstate, parserSetupArg);
+
+	if (pre_parse_analyze_hook)
+		(*pre_parse_analyze_hook) (pstate, parseTree);
 
 	query = transformTopLevelStmt(pstate, parseTree);
 
@@ -263,7 +323,7 @@ parse_sub_analyze(Node *parseTree, ParseState *parentParseState,
  * from the RawStmt into the finished Query.
  */
 Query *
-transformTopLevelStmt(ParseState *pstate, RawStmt *parseTree)
+transformTopLevelStmt(ParseState *pstate, RawStmt *parseTree) ///
 {
 	Query	   *result;
 
@@ -585,10 +645,15 @@ transformDeleteStmt(ParseState *pstate, DeleteStmt *stmt)
 	}
 
 	/* set up range table with just the result rel */
-	qry->resultRelation = setTargetTable(pstate, stmt->relation,
-										 stmt->relation->inh,
-										 true,
-										 ACL_DELETE);
+	if (set_target_table_alternative_hook)
+		qry->resultRelation = (*set_target_table_alternative_hook) (pstate, 
+											(Node *) stmt, qry->commandType);
+	else
+		qry->resultRelation = setTargetTable(pstate, stmt->relation,
+											 stmt->relation->inh,
+											 true,
+											 ACL_DELETE);
+
 	nsitem = pstate->p_target_nsitem;
 
 	/* disallow DELETE ... WHERE CURRENT OF on a view */
@@ -621,6 +686,9 @@ transformDeleteStmt(ParseState *pstate, DeleteStmt *stmt)
 	qual = transformWhereClause(pstate, stmt->whereClause,
 								EXPR_KIND_WHERE, "WHERE");
 
+	if (pre_transform_returning_hook)
+		(*pre_transform_returning_hook) (qry, stmt->returningClause, pstate);
+	
 	transformReturningClause(pstate, qry, stmt->returningClause,
 							 EXPR_KIND_RETURNING);
 
@@ -639,6 +707,9 @@ transformDeleteStmt(ParseState *pstate, DeleteStmt *stmt)
 	/* this must be done after collations, for reliable comparison of exprs */
 	if (pstate->p_hasAggs)
 		parseCheckAggregates(pstate, qry);
+
+	if (post_transform_delete_hook)
+		(*post_transform_delete_hook) (pstate, stmt, qry);
 
 	return qry;
 }
@@ -746,6 +817,9 @@ transformInsertStmt(ParseState *pstate, InsertStmt *stmt)
 	qry->resultRelation = setTargetTable(pstate, stmt->relation,
 										 false, false, targetPerms);
 
+	if (pre_transform_insert_hook)
+		(*pre_transform_insert_hook) (pstate, stmt, qry);
+	
 	/* Validate stmt->cols list, or build default list if no list given */
 	icolumns = checkInsertTargets(pstate, stmt->cols, &attrnos);
 	Assert(list_length(icolumns) == list_length(attrnos));
@@ -1012,6 +1086,10 @@ transformInsertStmt(ParseState *pstate, InsertStmt *stmt)
 									  false);
 	}
 
+	if (post_transform_insert_row_hook)
+		(*post_transform_insert_row_hook) (icolumns, exprList, 
+								RelationGetRelid(pstate->p_target_relation));
+
 	/*
 	 * Generate query's target list using the computed list of expressions.
 	 * Also, mark all the target columns as needing insert permissions.
@@ -1069,6 +1147,9 @@ transformInsertStmt(ParseState *pstate, InsertStmt *stmt)
 		Bitmapset  *selectedCols = stmt->returningInternal ?
 			bms_copy(perminfo->selectedCols) : NULL;
 
+		if (pre_transform_returning_hook)
+			(*pre_transform_returning_hook) (qry, stmt->returningClause, pstate);
+		
 		transformReturningClause(pstate, qry, stmt->returningClause,
 								 EXPR_KIND_RETURNING);
 
@@ -1455,7 +1536,6 @@ count_rowexpr_columns(ParseState *pstate, Node *expr)
 	return -1;
 }
 
-
 /*
  * transformSelectStmt -
  *	  transforms a Select Statement
@@ -1480,8 +1560,14 @@ transformSelectStmt(ParseState *pstate, SelectStmt *stmt,
 
 	qry->commandType = CMD_SELECT;
 
+	/* Unpack and process TSQL UNPIVOT nodes in stmt->fromClause, Process Top N Percent, if present */
+	if(transform_tsql_select_stmt_hook)
+	{
+		(*transform_tsql_select_stmt_hook)(pstate, stmt);
+	}
+
 	/* process the WITH clause independently of all else */
-	if (stmt->withClause)
+	if (stmt->withClause && ( sql_dialect == SQL_DIALECT_PG || transform_pivot_clause_hook == NULL || !stmt->isPivot))
 	{
 		qry->hasRecursive = stmt->withClause->recursive;
 		qry->cteList = transformWithClause(pstate, stmt->withClause);
@@ -1501,6 +1587,11 @@ transformSelectStmt(ParseState *pstate, SelectStmt *stmt,
 
 	/* make WINDOW info available for window functions, too */
 	pstate->p_windowdefs = stmt->windowClause;
+
+	if (stmt->isPivot && transform_pivot_clause_hook)
+	{
+		(*transform_pivot_clause_hook)(pstate, stmt);
+	}
 
 	/* process the FROM clause */
 	transformFromClause(pstate, stmt->fromClause);
@@ -1891,6 +1982,9 @@ transformSetOperationStmt(ParseState *pstate, SelectStmt *stmt)
 				 parser_errposition(pstate,
 									exprLocation((Node *) leftmostSelect->intoClause))));
 
+	if(pre_transform_setop_tree_hook)
+		pre_transform_setop_tree_hook(stmt, leftmostSelect);
+
 	/*
 	 * We need to extract ORDER BY and other top-level clauses here and not
 	 * let transformSetOperationTree() see them --- else it'll just recurse
@@ -1989,6 +2083,7 @@ transformSetOperationStmt(ParseState *pstate, SelectStmt *stmt)
 							  (AttrNumber) pstate->p_next_resno++,
 							  colName,
 							  false);
+		bbf_copy_target_entry_resorigname(tle, lefttle);
 		qry->targetList = lappend(qry->targetList, tle);
 		targetvars = lappend(targetvars, var);
 		targetnames = lappend(targetnames, makeString(colName));
@@ -2040,6 +2135,9 @@ transformSetOperationStmt(ParseState *pstate, SelectStmt *stmt)
 	 * this, add_setop_child_rel_equivalences() will need to be updated.
 	 */
 	tllen = list_length(qry->targetList);
+
+	if (pre_transform_setop_sort_clause_hook)
+		pre_transform_setop_sort_clause_hook(pstate, qry, sortClause, leftmostQuery);
 
 	qry->sortClause = transformSortClause(pstate,
 										  sortClause,
@@ -2408,8 +2506,8 @@ constructSetOpTargetlist(ParseState *pstate, SetOperationStmt *op,
 		if (lcoltype != UNKNOWNOID)
 			lcolnode = coerce_to_common_type(pstate, lcolnode,
 											 rescoltype, context);
-		else if (IsA(lcolnode, Const) ||
-				 IsA(lcolnode, Param))
+		else if ((IsA(lcolnode, Const) ||
+				 IsA(lcolnode, Param)) && sql_dialect != SQL_DIALECT_TSQL)
 		{
 			lcolnode = coerce_to_common_type(pstate, lcolnode,
 											 rescoltype, context);
@@ -2419,8 +2517,8 @@ constructSetOpTargetlist(ParseState *pstate, SetOperationStmt *op,
 		if (rcoltype != UNKNOWNOID)
 			rcolnode = coerce_to_common_type(pstate, rcolnode,
 											 rescoltype, context);
-		else if (IsA(rcolnode, Const) ||
-				 IsA(rcolnode, Param))
+		else if ((IsA(rcolnode, Const) ||
+				 IsA(rcolnode, Param)) && sql_dialect != SQL_DIALECT_TSQL)
 		{
 			rcolnode = coerce_to_common_type(pstate, rcolnode,
 											 rescoltype, context);
@@ -2536,6 +2634,7 @@ determineRecursiveColTypes(ParseState *pstate, Node *larg, List *nrtargetlist)
 							  next_resno++,
 							  colName,
 							  false);
+		bbf_copy_target_entry_resorigname(tle, lefttle);
 		targetList = lappend(targetList, tle);
 	}
 
@@ -2597,10 +2696,14 @@ transformUpdateStmt(ParseState *pstate, UpdateStmt *stmt)
 		qry->hasModifyingCTE = pstate->p_hasModifyingCTE;
 	}
 
-	qry->resultRelation = setTargetTable(pstate, stmt->relation,
-										 stmt->relation->inh,
-										 true,
-										 ACL_UPDATE);
+	if (set_target_table_alternative_hook)
+		qry->resultRelation = (*set_target_table_alternative_hook) (pstate, 
+											(Node *) stmt, qry->commandType);
+	else
+		qry->resultRelation = setTargetTable(pstate, stmt->relation,
+											 stmt->relation->inh,
+											 true,
+											 ACL_UPDATE);
 
 	/* disallow UPDATE ... WHERE CURRENT OF on a view */
 	if (stmt->whereClause &&
@@ -2626,7 +2729,11 @@ transformUpdateStmt(ParseState *pstate, UpdateStmt *stmt)
 	nsitem->p_lateral_only = false;
 	nsitem->p_lateral_ok = true;
 
-	qual = transformWhereClause(pstate, stmt->whereClause,
+	/* Check if self-join transformation is needed for update satatement with output clause */
+	if (pre_output_clause_transformation_hook)
+		qual = (*pre_output_clause_transformation_hook) (pstate, stmt, qry);
+	else
+		qual = transformWhereClause(pstate, stmt->whereClause,
 								EXPR_KIND_WHERE, "WHERE");
 
 	transformReturningClause(pstate, qry, stmt->returningClause,
@@ -3316,9 +3423,29 @@ transformCallStmt(ParseState *pstate, CallStmt *stmt)
 	targs = NIL;
 	foreach(lc, stmt->funccall->args)
 	{
-		targs = lappend(targs, transformExpr(pstate,
-											 (Node *) lfirst(lc),
-											 EXPR_KIND_CALL_ARGUMENT));
+		if (sql_dialect == SQL_DIALECT_TSQL && 
+			(nodeTag((Node*)lfirst(lc)) == T_SetToDefault))
+		{
+			// For Tsql Default in function call, we set it to UNKNOWN in parser stage
+			// In analyzer it'll use other types to detect the right func candidate
+			((SetToDefault *)lfirst(lc))->typeId = UNKNOWNOID;
+			targs = lappend(targs, (Node *) lfirst(lc));
+		}
+		else if (sql_dialect == SQL_DIALECT_TSQL && 
+			 nodeTag((Node*)lfirst(lc)) == T_NamedArgExpr &&
+			 nodeTag(((NamedArgExpr*)lfirst(lc))->arg) == T_SetToDefault)
+		{
+			// For Tsql Default in function call, we set it to UNKNOWN in parser stage
+			// In analyzer it'll use other types to detect the right func candidate
+			((SetToDefault *)((NamedArgExpr*)lfirst(lc))->arg)->typeId = UNKNOWNOID;
+			targs = lappend(targs, (Node *) lfirst(lc));
+		}
+		else
+		{
+			targs = lappend(targs, transformExpr(pstate,
+												(Node *) lfirst(lc),
+												EXPR_KIND_CALL_ARGUMENT));
+		}
 	}
 
 	node = ParseFuncOrColumn(pstate,

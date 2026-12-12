@@ -2270,7 +2270,7 @@ lazy_scan_noprune(LVRelState *vacrel,
 		tuple.t_len = ItemIdGetLength(itemid);
 		tuple.t_tableOid = RelationGetRelid(vacrel->rel);
 
-		switch (HeapTupleSatisfiesVacuum(&tuple, vacrel->cutoffs.OldestXmin,
+		switch (HeapTupleSatisfiesVacuum(vacrel->rel, &tuple, vacrel->cutoffs.OldestXmin,
 										 buf))
 		{
 			case HEAPTUPLE_DELETE_IN_PROGRESS:
@@ -3709,7 +3709,7 @@ heap_page_would_be_all_visible(Relation rel, Buffer buf,
 
 		/* Visibility checks may do IO or allocate memory */
 		Assert(CritSectionCount == 0);
-		switch (HeapTupleSatisfiesVacuumHorizon(&tuple, buf, &dead_after))
+		switch (HeapTupleSatisfiesVacuumHorizon(rel, &tuple, buf, &dead_after))
 		{
 			case HEAPTUPLE_LIVE:
 				{

@@ -5,8 +5,10 @@
 
 #include "access/xlog_internal.h"
 #include "access/xlog_smgr.h"
+#include "fmgr.h"
 #include "guc_internal.h"
 #include "miscadmin.h"
+#include "postmaster/bbf_protocol.h"
 #include "postmaster/protocol_extension.h"
 #include "storage/fd.h"
 #include "storage/smgr.h"
@@ -86,6 +88,22 @@ MimusAvailableFeatures(bool ready)
 			features |= MIMUS_MYSQL;
 	}
 
+	/* The TDS library uses PG_MODULE_MAGIC without a module name. */
+	if (listen_init_hook)
+	{
+		for (DynamicFileList *lib = get_first_loaded_module(); lib; lib = get_next_loaded_module(lib))
+		{
+			const char *path;
+			const char *name;
+			const char *version;
+			const char *sep;
+
+			get_loaded_module_details(lib, &path, &name, &version);
+			sep = last_dir_separator(path);
+			if (strcmp(sep ? sep + 1 : path, "babelfishpg_tds" DLSUFFIX) == 0)
+				features |= MIMUS_BABELFISH;
+		}
+	}
 	return features;
 }
 

@@ -112,6 +112,9 @@ recordMultipleDependencies(const ObjectAddress *depender,
 		 */
 		if (isObjectPinned(referenced))
 			continue;
+		
+		if (is_enr_to_sys_object_dependency_hook && (*is_enr_to_sys_object_dependency_hook) (depender, referenced))
+			continue;
 
 		/*
 		 * Make sure the new referenced object doesn't go away while we record
@@ -340,7 +343,8 @@ deleteDependencyRecordsFor(Oid classId, Oid objectId,
 			((Form_pg_depend) GETSTRUCT(tup))->deptype == DEPENDENCY_EXTENSION)
 			continue;
 
-		CatalogTupleDelete(depRel, &tup->t_self);
+		if (!ENRDropTuple(depRel, tup))
+			CatalogTupleDelete(depRel, &tup->t_self);
 		count++;
 	}
 

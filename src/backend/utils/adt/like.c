@@ -22,9 +22,13 @@
 #include "catalog/pg_collation.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "parser/parser.h"
 #include "utils/fmgrprotos.h"
 #include "utils/pg_locale.h"
+#include "utils/varlena.h"
 #include "varatt.h"
+#include "postgres_ext.h"
+
 
 
 #define LIKE_TRUE						1
@@ -92,6 +96,21 @@ wchareq(const char *p1, int p1len, const char *p2, int p2len)
 
 #define NextByte(p, plen)	((p)++, (plen)--)
 
+#define BBF_ESC_CHAR_REPLC "\357\277\277"
+#define BBF_ESC_CHAR_REPLC_LEN (sizeof(BBF_ESC_CHAR_REPLC) - 1)
+
+/* T-SQL encodes an explicit ESCAPE in the pattern as U+FFFF. */
+static inline int
+like_escape_length(const char *p, size_t len)
+{
+	if (sql_dialect != SQL_DIALECT_TSQL)
+		return *p == '\\' ? 1 : 0;
+	if (len >= BBF_ESC_CHAR_REPLC_LEN &&
+		memcmp(p, BBF_ESC_CHAR_REPLC, BBF_ESC_CHAR_REPLC_LEN) == 0)
+		return BBF_ESC_CHAR_REPLC_LEN;
+	return 0;
+}
+
 /* Set up to compile like_match.c for multibyte characters */
 #define CHAREQ(p1, p1len, p2, p2len) wchareq((p1), (p1len), (p2), (p2len))
 #define NextChar(p, plen) \
@@ -151,6 +170,10 @@ GenericMatchText(const char *s, int slen, const char *p, int plen, Oid collation
 				 errhint("Use the COLLATE clause to set the collation explicitly.")));
 	}
 
+	if (sql_dialect == SQL_DIALECT_TSQL && set_like_collation_hook)
+	{
+		set_like_collation_hook(collation);
+	}
 	locale = pg_newlocale_from_collation(collation);
 
 	if (pg_database_encoding_max_length() == 1)
@@ -188,6 +211,11 @@ Generic_Text_IC_like(text *str, text *pat, Oid collation)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("nondeterministic collations are not supported for ILIKE")));
+
+	if (sql_dialect == SQL_DIALECT_TSQL && set_like_collation_hook)
+	{
+		set_like_collation_hook(collation);
+	}
 
 	/*
 	 * For efficiency reasons, in the C locale we don't call lower() on the
@@ -330,6 +358,11 @@ bytealike(PG_FUNCTION_ARGS)
 	p = VARDATA_ANY(pat);
 	plen = VARSIZE_ANY_EXHDR(pat);
 
+	if (sql_dialect == SQL_DIALECT_TSQL && set_like_collation_hook)
+	{
+		set_like_collation_hook(PG_GET_COLLATION());
+	}
+
 	result = (SB_MatchText(s, slen, p, plen, 0) == LIKE_TRUE);
 
 	PG_RETURN_BOOL(result);
@@ -350,6 +383,11 @@ byteanlike(PG_FUNCTION_ARGS)
 	slen = VARSIZE_ANY_EXHDR(str);
 	p = VARDATA_ANY(pat);
 	plen = VARSIZE_ANY_EXHDR(pat);
+
+	if (sql_dialect == SQL_DIALECT_TSQL && set_like_collation_hook)
+	{
+		set_like_collation_hook(PG_GET_COLLATION());
+	}
 
 	result = (SB_MatchText(s, slen, p, plen, 0) != LIKE_TRUE);
 

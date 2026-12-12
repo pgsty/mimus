@@ -42,11 +42,19 @@
 #include "catalog/pg_tablespace.h"
 #include "catalog/pg_type.h"
 #include "miscadmin.h"
+#include "parser/parser.h"
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+
+IsExtendedCatalogHookType IsExtendedCatalogHook;
+IsToastRelationHookType IsToastRelationHook;
+IsToastClassHookType IsToastClassHook;
+
+GetNewTempObjectId_hook_type GetNewTempObjectId_hook;
+GetNewTempOidWithIndex_hook_type GetNewTempOidWithIndex_hook;
 
 /*
  * Parameters to determine when to emit a log message in
@@ -120,6 +128,10 @@ IsCatalogRelation(Relation relation)
 bool
 IsCatalogRelationOid(Oid relid)
 {
+	/* Allows extension to add new catalog tables on demand */
+	if (IsExtendedCatalogHook && IsExtendedCatalogHook(relid))
+		return true;
+
 	/*
 	 * We consider a relation to be a system catalog if it has a pinned OID.
 	 * This includes all the defined catalogs, their indexes, and their TOAST
@@ -246,6 +258,10 @@ HasVersionedAttributes(Relation relation)
 bool
 IsToastRelation(Relation relation)
 {
+	/* Allows extension to find toast table somewhere else. eg: ENR */
+	if (IsToastRelationHook && IsToastRelationHook(relation))
+		return true;
+
 	/*
 	 * What we actually check is whether the relation belongs to a pg_toast
 	 * namespace.  This should be equivalent because of restrictions that are
@@ -267,6 +283,10 @@ bool
 IsToastClass(Form_pg_class reltuple)
 {
 	Oid			relnamespace = reltuple->relnamespace;
+
+	/* Allows extension to find toast table somewhere else. eg: ENR */
+	if (IsToastClassHook && IsToastClassHook(reltuple))
+		return true;
 
 	return IsToastNamespace(relnamespace);
 }
@@ -498,7 +518,7 @@ GetNewOidWithIndex(Relation relation, Oid indexId, AttrNumber oidcolumn)
 	/* Only system relations are supported */
 	Assert(IsSystemRelation(relation));
 
-	/* In bootstrap mode, we don't have any indexes to use */
+	/* In bootstrap mode, we don't have any indexes to use. No temp objects in bootstrap mode. */
 	if (IsBootstrapProcessingMode())
 		return GetNewObjectId();
 
@@ -601,6 +621,8 @@ GetNewRelFileNumber(Oid reltablespace, Relation pg_class, char relpersistence)
 	RelPathStr	rpath;
 	bool		collides;
 	ProcNumber	procNumber;
+	int			tries = 0;
+	bool use_bbf_oid_buffer;
 
 	/*
 	 * If we ever get here during pg_upgrade, there's something wrong; all
@@ -636,16 +658,37 @@ GetNewRelFileNumber(Oid reltablespace, Relation pg_class, char relpersistence)
 	 */
 	rlocator.backend = procNumber;
 
+	use_bbf_oid_buffer = (relpersistence == RELPERSISTENCE_TEMP && UseTempOidBuffer());
+
 	do
 	{
 		CHECK_FOR_INTERRUPTS();
 
 		/* Generate the OID */
 		if (pg_class)
-			rlocator.locator.relNumber = GetNewOidWithIndex(pg_class, ClassOidIndexId,
+		{
+			/* Temp tables use temp OID logic */
+			if (use_bbf_oid_buffer)
+			{
+				rlocator.locator.relNumber = GetNewTempOidWithIndex_hook(pg_class, ClassOidIndexId,
+													Anum_pg_class_oid);
+				elog(DEBUG1, "New OID generated from the temp oid buffer: %u for backend with id: %d and with pg_class", rlocator.locator.relNumber, procNumber);
+			}
+			else
+				rlocator.locator.relNumber = GetNewOidWithIndex(pg_class, ClassOidIndexId,
 															Anum_pg_class_oid);
+		}	
 		else
-			rlocator.locator.relNumber = GetNewObjectId();
+		{
+			/* Temp tables use temp OID logic */
+			if (use_bbf_oid_buffer)
+			{
+				rlocator.locator.relNumber = GetNewTempObjectId_hook();
+				elog(DEBUG1, "New OID generated from the temp oid buffer: %u for backend with id: %d and without pg_class", rlocator.locator.relNumber, procNumber);
+			}
+			else
+				rlocator.locator.relNumber = GetNewObjectId();
+		}
 
 		/* Check for existing file of same name */
 		rpath = relpath(rlocator, MAIN_FORKNUM);
@@ -666,6 +709,12 @@ GetNewRelFileNumber(Oid reltablespace, Relation pg_class, char relpersistence)
 			 */
 			collides = false;
 		}
+
+		if (use_bbf_oid_buffer && tries > temp_oid_buffer_size)
+			ereport(ERROR,
+				(errmsg("Unable to allocate oid for temp table. Drop some temporary tables or start a new session.")));
+
+		tries++;
 	} while (collides);
 
 	return rlocator.locator.relNumber;

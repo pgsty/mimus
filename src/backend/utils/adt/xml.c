@@ -94,6 +94,7 @@
 #include "nodes/execnodes.h"
 #include "nodes/miscnodes.h"
 #include "nodes/nodeFuncs.h"
+#include "parser/parser.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
@@ -230,6 +231,10 @@ const TableFuncRoutine XmlTableRoutine =
 	.GetValue = XmlTableGetValue,
 	.DestroyOpaque = XmlTableDestroyOpaque
 };
+
+#ifdef USE_LIBXML
+openxml_set_namespaces_hook_type openxml_set_namespaces_hook = NULL;
+#endif
 
 #define NO_XML_SUPPORT() \
 	ereport(ERROR, \
@@ -4419,7 +4424,6 @@ xpath_internal(text *xpath_expr_text, xmltype *data, ArrayType *namespaces,
 	Datum	   *ns_names_uris;
 	bool	   *ns_names_uris_nulls;
 	int			ns_count;
-
 	/*
 	 * Namespace mappings are passed as text[].  If an empty array is passed
 	 * (ndim = 0, "0-dimensional"), then there are no namespace mappings.
@@ -4585,6 +4589,16 @@ xpath_internal(text *xpath_expr_text, xmltype *data, ArrayType *namespaces,
 	xmlFreeParserCtxt(ctxt);
 
 	pg_xml_done(xmlerrcxt, false);
+}
+
+/*
+ * Wrapper around xpath_internal(), used by Babelfish
+ */
+void
+xpath_internal_wrapper(text *xpath_expr_text, xmltype *data, ArrayType *namespaces,
+			   int *res_nitems, ArrayBuildState *astate)
+{
+	xpath_internal(xpath_expr_text, data, namespaces, res_nitems, astate);
 }
 #endif							/* USE_LIBXML */
 
@@ -4874,6 +4888,14 @@ XmlTableSetNamespace(TableFuncScanState *state, const char *name, const char *ur
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("DEFAULT namespace is not supported")));
 	xtCxt = GetXmlTableBuilderPrivateData(state, "XmlTableSetNamespace");
+
+	/*
+	 * For TSQL OPENXML, following hook will fetch and register namespaces in
+	 * Xpath context.  Only the TSQL dialect can produce OPENXML, so a plain
+	 * XMLTABLE falls through to the standard registration below.
+	 */
+	if (sql_dialect == SQL_DIALECT_TSQL && openxml_set_namespaces_hook)
+		return openxml_set_namespaces_hook(xtCxt->xpathcxt, xtCxt->xmlerrcxt, (char *) uri);
 
 	if (xmlXPathRegisterNs(xtCxt->xpathcxt,
 						   pg_xmlCharStrndup(name, strlen(name)),
@@ -5194,3 +5216,28 @@ XmlTableDestroyOpaque(TableFuncScanState *state)
 	NO_XML_SUPPORT();
 #endif							/* not USE_LIBXML */
 }
+
+#ifdef USE_LIBXML
+xmlDocPtr
+xml_parse_wrapper(text *data, XmlOptionType xmloption_arg,
+				  bool preserve_whitespace, int encoding,
+				  XmlOptionType *parsed_xmloptiontype, xmlNodePtr *parsed_nodes,
+				  Node *escontext)
+{
+	return xml_parse(data, xmloption_arg, preserve_whitespace,
+					 encoding, parsed_xmloptiontype, parsed_nodes, escontext);
+}
+
+xmlChar *
+pg_xmlCharStrndup_wrapper(const char *str, size_t len)
+{
+	return pg_xmlCharStrndup(str, len);
+}
+
+int
+parse_xml_decl_wrapper(const xmlChar *str, size_t *lenp,
+					   xmlChar **version, xmlChar **encoding, int *standalone)
+{
+	return parse_xml_decl(str, lenp, version, encoding, standalone);
+}
+#endif							/* USE_LIBXML */

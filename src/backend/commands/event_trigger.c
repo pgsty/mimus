@@ -117,6 +117,7 @@ static bool obtain_object_name_namespace(const ObjectAddress *object,
 										 SQLDropObject *obj);
 static const char *stringify_grant_objtype(ObjectType objtype);
 static const char *stringify_adefprivs_objtype(ObjectType objtype);
+pltsql_get_object_identity_event_trigger_hook_type pltsql_get_object_identity_event_trigger_hook = NULL;
 static void SetDatabaseHasLoginEventTriggers(void);
 
 /*
@@ -1123,7 +1124,14 @@ EventTriggerInvoke(List *fn_oid_list, EventTriggerData *trigdata)
 								 InvalidOid, (Node *) trigdata, NULL);
 		pgstat_init_function_usage(fcinfo, &fcusage);
 		FunctionCallInvoke(fcinfo);
-		pgstat_end_function_usage(&fcusage, true);
+		if (pltsql_pgstat_end_function_usage_hook)
+		{
+			(*pltsql_pgstat_end_function_usage_hook)(fcinfo, &fcusage, PROKIND_FUNCTION, true);
+		}
+		else
+		{
+			pgstat_end_function_usage(&fcusage, true);
+		}
 
 		/* Reclaim memory. */
 		MemoryContextReset(context);
@@ -2145,7 +2153,14 @@ pg_event_trigger_ddl_commands(PG_FUNCTION_ARGS)
 					 * rather than failing.  This can happen for example with
 					 * some subcommand combinations of ALTER TABLE.
 					 */
-					identity = getObjectIdentity(&addr, true);
+					if (pltsql_get_object_identity_event_trigger_hook)
+					{
+						identity = (*pltsql_get_object_identity_event_trigger_hook)(&addr);
+					}
+					else
+					{
+						identity = getObjectIdentity(&addr, true);
+					}
 					if (identity == NULL)
 						continue;
 

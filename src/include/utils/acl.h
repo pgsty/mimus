@@ -35,6 +35,7 @@
 #include "access/htup.h"
 #include "nodes/parsenodes.h"
 #include "parser/parse_node.h"
+#include "utils/aclchk_internal.h"
 #include "utils/snapshot.h"
 
 
@@ -290,5 +291,34 @@ extern void RemoveRoleFromInitPriv(Oid roleid,
 extern bool object_ownercheck(Oid classid, Oid objectid, Oid roleid);
 extern bool has_createrole_privilege(Oid roleid);
 extern bool has_bypassrls_privilege(Oid roleid);
+
+typedef bool (*tsql_has_linked_srv_permissions_hook_type) (Oid roleid);
+extern PGDLLEXPORT tsql_has_linked_srv_permissions_hook_type tsql_has_linked_srv_permissions_hook;
+
+typedef Oid (*bbf_get_sysadmin_oid_hook_type) (void);
+extern PGDLLEXPORT bbf_get_sysadmin_oid_hook_type bbf_get_sysadmin_oid_hook;
+
+typedef Oid (*get_bbf_admin_oid_hook_type) (void);
+extern PGDLLEXPORT get_bbf_admin_oid_hook_type get_bbf_admin_oid_hook;
+
+typedef void (*bbf_execute_grantstmt_as_dbsecadmin_hook_type) (ObjectType objType, Oid objId, Oid ownerId, AclMode privileges, Oid *grantorId, AclMode *grantOptions);
+extern PGDLLEXPORT bbf_execute_grantstmt_as_dbsecadmin_hook_type bbf_execute_grantstmt_as_dbsecadmin_hook;
+
+typedef Oid (*pltsql_get_object_owner_hook_type) (Oid, Oid);
+extern PGDLLEXPORT pltsql_get_object_owner_hook_type pltsql_get_object_owner_hook;
+
+typedef bool (*is_bbf_db_ddladmin_operation_hook_type) (Oid namespaceId);
+extern PGDLLEXPORT is_bbf_db_ddladmin_operation_hook_type is_bbf_db_ddladmin_operation_hook;
+
+typedef bool (*pltsql_allow_storing_init_privs_hook_type) (Oid objoid, Oid classoid, int objsubid);
+extern PGDLLEXPORT pltsql_allow_storing_init_privs_hook_type pltsql_allow_storing_init_privs_hook;
+
+typedef bool (*bbf_check_member_has_direct_priv_to_grant_role_hook_type) (Oid, Oid);
+extern PGDLLEXPORT bbf_check_member_has_direct_priv_to_grant_role_hook_type bbf_check_member_has_direct_priv_to_grant_role_hook;
+
+#define IS_BBF_DB_DDLADMIN(namespaceId) \
+	(is_bbf_db_ddladmin_operation_hook &&       \
+	 is_bbf_db_ddladmin_operation_hook(namespaceId))
+
 
 #endif							/* ACL_H */

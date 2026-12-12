@@ -72,6 +72,7 @@
 #include <dbghelp.h>
 #endif
 
+#include "access/parallel.h"
 #include "access/xact.h"
 #include "common/ip.h"
 #include "libpq/libpq.h"
@@ -204,7 +205,6 @@ static void write_console(const char *line, int len);
 static const char *process_log_prefix_padding(const char *p, int *ppadding);
 static void log_line_prefix(StringInfo buf, ErrorData *edata);
 static void send_message_to_server_log(ErrorData *edata);
-static void send_message_to_frontend(ErrorData *edata);
 static void append_with_tabs(StringInfo buf, const char *str);
 
 
@@ -1935,7 +1935,12 @@ EmitErrorReport(void)
 
 	/* Send to client, if enabled */
 	if (edata->output_to_client)
-		send_message_to_frontend(edata);
+	{
+		if (MyProcPort)
+			MyProcPort->protocol_config->fn_send_message(edata);
+		else
+			send_message_to_frontend(edata);
+	}
 
 	MemoryContextSwitchTo(oldcontext);
 	recursion_depth--;
@@ -2141,6 +2146,14 @@ ThrowErrorData(ErrorData *edata)
 	if (edata->internalquery)
 		newedata->internalquery = pstrdup(edata->internalquery);
 
+	/*
+	 * Generally, vanilla postgres does not share messaged_id with leader node from
+	 * parallel worker. But case of Babelfish where message_id is needed to find
+	 * T-SQL error code; below hook is defined to handle message_id for Babelfish. 
+	 */
+	if (edata->message_id)
+		newedata->message_id = (const char *) pstrdup(edata->message_id);
+
 	MemoryContextSwitchTo(oldcontext);
 	recursion_depth--;
 
@@ -2171,6 +2184,14 @@ ReThrowError(ErrorData *edata)
 	memcpy(newedata, edata, sizeof(ErrorData));
 
 	/* Make copies of separately-allocated fields */
+	if (newedata->filename)
+		newedata->filename = pstrdup(newedata->filename);
+	if (newedata->funcname)
+		newedata->funcname = pstrdup(newedata->funcname);
+	if (newedata->domain)
+		newedata->domain = pstrdup(newedata->domain);
+	if (newedata->context_domain)
+		newedata->context_domain = pstrdup(newedata->context_domain);
 	if (newedata->message)
 		newedata->message = pstrdup(newedata->message);
 	if (newedata->detail)
@@ -2183,6 +2204,8 @@ ReThrowError(ErrorData *edata)
 		newedata->context = pstrdup(newedata->context);
 	if (newedata->backtrace)
 		newedata->backtrace = pstrdup(newedata->backtrace);
+	if (newedata->message_id)
+		newedata->message_id = pstrdup(newedata->message_id);
 	if (newedata->schema_name)
 		newedata->schema_name = pstrdup(newedata->schema_name);
 	if (newedata->table_name)
@@ -4000,7 +4023,7 @@ err_sendstring(StringInfo buf, const char *str)
 /*
  * Write error report to client
  */
-static void
+void
 send_message_to_frontend(ErrorData *edata)
 {
 	StringInfoData msgbuf;
@@ -4135,6 +4158,15 @@ send_message_to_frontend(ErrorData *edata)
 		{
 			pq_sendbyte(&msgbuf, PG_DIAG_SOURCE_FUNCTION);
 			err_sendstring(&msgbuf, edata->funcname);
+		}
+
+		if (IsBabelfishParallelWorker())
+		{
+			if (edata->message_id)
+			{
+				pq_sendbyte(&msgbuf, PG_DIAG_MESSAGE_ID);
+				err_sendstring(&msgbuf, edata->message_id);
+			}
 		}
 
 		pq_sendbyte(&msgbuf, '\0'); /* terminator */
@@ -4303,4 +4335,10 @@ vwrite_stderr(const char *fmt, va_list ap)
 		fflush(stderr);
 	}
 #endif
+}
+
+bool
+error_stack_full(void)
+{
+	return (errordata_stack_depth+1 >= ERRORDATA_STACK_SIZE);
 }

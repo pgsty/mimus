@@ -24,6 +24,7 @@
 #include "catalog/pg_attrdef.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
+#include "utils/queryenvironment.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
 
@@ -243,7 +244,8 @@ RemoveAttrDefaultById(Oid attrdefId)
 	myrel = relation_open(myrelid, AccessExclusiveLock);
 
 	/* Now we can delete the pg_attrdef row */
-	CatalogTupleDelete(attrdef_rel, &tuple->t_self);
+	if (!ENRDropTuple(attrdef_rel, tuple))
+		CatalogTupleDelete(attrdef_rel, &tuple->t_self);
 
 	systable_endscan(scan);
 	table_close(attrdef_rel, RowExclusiveLock);

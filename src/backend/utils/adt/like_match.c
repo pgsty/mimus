@@ -111,6 +111,7 @@ MatchText(const char *t, int tlen, const char *p, int plen, pg_locale_t locale)
 		if (*p == '%')
 		{
 			char		firstpat;
+			int			escape_len;
 
 			/*
 			 * % processing is essentially a search for a text position at
@@ -161,20 +162,22 @@ MatchText(const char *t, int tlen, const char *p, int plen, pg_locale_t locale)
 			 * rely on the first byte of a match being equal, so we have to
 			 * recurse in any case.
 			 */
-			if (*p == '\\')
+			escape_len = like_escape_length(p, plen);
+			if (escape_len > 0)
 			{
-				if (plen < 2)
+				if (plen <= escape_len)
 					ereport(ERROR,
 							(errcode(ERRCODE_INVALID_ESCAPE_SEQUENCE),
 							 errmsg("LIKE pattern must not end with escape character")));
-				firstpat = GETCHAR(p[1]);
+				firstpat = GETCHAR(p[escape_len]);
 			}
 			else
 				firstpat = GETCHAR(*p);
 
 			while (tlen > 0)
 			{
-				if (GETCHAR(*t) == firstpat || nondeterministic)
+				if (GETCHAR(*t) == firstpat || nondeterministic ||
+					(sql_dialect == SQL_DIALECT_TSQL && *p == '['))
 				{
 					int			matched = MatchText(t, tlen, p, plen, locale);
 
@@ -197,6 +200,68 @@ MatchText(const char *t, int tlen, const char *p, int plen, pg_locale_t locale)
 			NextChar(t, tlen);
 			NextByte(p, plen);
 			continue;
+		}
+		else if (sql_dialect == SQL_DIALECT_TSQL && *p == '[')
+		{
+			/* Tsql deal with [ and ] wild character */
+			Oid cid = InvalidOid;
+			bool find_match = false, reverse_mode = false, close_bracket = false;
+			const char * prev = NULL;
+			if (get_like_collation_hook)
+				cid = get_like_collation_hook();
+
+			NextByte(p, plen);
+			if (plen > 0 && *p == '^')
+			{
+				reverse_mode = true;
+				NextByte(p, plen);
+			}
+			while (plen > 0)
+			{
+				if (*p == ']')
+				{
+					close_bracket = true;
+					break;
+				}
+				if (find_match)
+				{
+					NextByte(p, plen);
+					continue;
+				}
+				if (*p == '-' && prev)
+				{
+					NextByte(p, plen);
+					if (plen == 0)
+						return LIKE_FALSE;
+					Assert(cid != InvalidOid);
+					if (varstr_cmp(t, 1, prev, 1, cid) >= 0 && varstr_cmp(t, 1, p, 1, cid) <= 0)
+					{
+						find_match = true;
+					}
+				}
+				else if (GETCHAR(*p) == GETCHAR(*t))
+				{
+					prev = p;
+					NextByte(p, plen);
+					if (plen > 0 && *p != '-')
+						find_match = true;
+					continue;
+				}
+				prev = p;
+				NextByte(p, plen);
+			}
+			if (!find_match && !reverse_mode)
+			{
+				return LIKE_FALSE;
+			}
+			if (!close_bracket)
+			{
+				return LIKE_FALSE;
+			}
+			if (find_match && reverse_mode)
+			{
+				return LIKE_FALSE;
+			}
 		}
 		else if (nondeterministic)
 		{
@@ -227,16 +292,20 @@ MatchText(const char *t, int tlen, const char *p, int plen, pg_locale_t locale)
 			found_escape = false;
 			while (p1len > 0)
 			{
-				if (*p1 == '\\')
+				int escape_len = like_escape_length(p1, p1len);
+
+				if (escape_len > 0)
 				{
 					found_escape = true;
-					NextByte(p1, p1len);
+					p1 += escape_len;
+					p1len -= escape_len;
 					if (p1len == 0)
 						ereport(ERROR,
 								(errcode(ERRCODE_INVALID_ESCAPE_SEQUENCE),
 								 errmsg("LIKE pattern must not end with escape character")));
 				}
-				else if (*p1 == '_' || *p1 == '%')
+				else if (*p1 == '_' || *p1 == '%' ||
+						 (sql_dialect == SQL_DIALECT_TSQL && *p1 == '['))
 					break;
 				/* Advance over regular or escaped character */
 				NextByte(p1, p1len);
@@ -255,8 +324,7 @@ MatchText(const char *t, int tlen, const char *p, int plen, pg_locale_t locale)
 				b = buf = palloc(p1 - p);
 				for (const char *c = p; c < p1; c++)
 				{
-					if (*c == '\\')
-						c++;	/* we already checked this isn't the end */
+					c += like_escape_length(c, p1 - c);
 					*(b++) = *c;
 				}
 
@@ -346,10 +414,12 @@ MatchText(const char *t, int tlen, const char *p, int plen, pg_locale_t locale)
 			}					/* end loop over substrings starting at t */
 		}
 		/* the rest of this loop considers only deterministic cases */
-		else if (*p == '\\')
+		else if (like_escape_length(p, plen) > 0)
 		{
-			/* Next pattern byte must match literally, whatever it is */
-			NextByte(p, plen);
+			int escape_len = like_escape_length(p, plen);
+
+			p += escape_len;
+			plen -= escape_len;
 			/* ... and there had better be one, per SQL standard */
 			if (plen <= 0)
 				ereport(ERROR,
@@ -378,6 +448,20 @@ MatchText(const char *t, int tlen, const char *p, int plen, pg_locale_t locale)
 		 */
 		NextByte(t, tlen);
 		NextByte(p, plen);
+	}
+
+	if (sql_dialect == SQL_DIALECT_TSQL && tlen > 0)
+	{
+		/* End of pattern, but not of text.
+		 *
+		 * In T-SQL, trailing blanks, in the text to which the pattern is matched, are ignored.
+		 * For example, a text 'abc ' (abc followed by a single space) should be matched
+		 * by a pattern 'abc' (abc without a space).
+		 */
+		while (tlen > 0 && *t == ' ')
+			NextByte(t, tlen);
+		if (tlen <= 0)
+			return LIKE_TRUE;
 	}
 
 	if (tlen > 0)
@@ -424,9 +508,26 @@ do_like_escape(text *pat, text *esc)
 	/*
 	 * Worst-case pattern growth is 2x --- unlikely, but it's hardly worth
 	 * trying to calculate the size more accurately than that.
+	 * 
+	 * Worst-case pattern growth is 4x in tsql. The replaced escape char is 
+	 * 4 time larger than single 1 byte char
 	 */
-	result = (text *) palloc(plen * 2 + VARHDRSZ);
+	if (sql_dialect == SQL_DIALECT_TSQL)
+		result = (text *) palloc(add_size(mul_size(plen, 4), VARHDRSZ));
+	else
+		result = (text *) palloc(plen * 2 + VARHDRSZ);
 	r = VARDATA(result);
+
+	if (sql_dialect == SQL_DIALECT_TSQL && elen==0)
+	{
+		/*
+		 * Escape string is empty, just throw the error.
+		 */
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_ESCAPE_SEQUENCE),
+				errmsg("The invalid escape character \"\" was specified in a LIKE predicate."),
+				errhint("Escape string must be null or one character.")));
+	}
 
 	if (elen == 0)
 	{
@@ -456,41 +557,69 @@ do_like_escape(text *pat, text *esc)
 		e = VARDATA_ANY(esc);
 		elen = VARSIZE_ANY_EXHDR(esc);
 
-		/*
-		 * If specified escape is '\', just copy the pattern as-is.
-		 */
-		if (*e == '\\')
+		if (sql_dialect == SQL_DIALECT_TSQL)
 		{
-			memcpy(result, pat, VARSIZE_ANY(pat));
-			return result;
+			/* convert occurrences of the specified escape character to
+			 * BBF_ESC_CHAR_REPLC \uFFFF 
+			 */
+			afterescape = false;
+			while (plen > 0)
+			{
+				if (CHAREQ(p, plen, e, elen) && !afterescape)
+				{
+					/* check if direct copy string (unicode char) is valid */
+					
+					for (int i = 0; i < BBF_ESC_CHAR_REPLC_LEN; i++){
+						*r++ = BBF_ESC_CHAR_REPLC[i];
+					}
+					NextChar(p, plen);
+					afterescape = true;
+				}
+				else
+				{
+					CopyAdvChar(r, p, plen);
+					afterescape = false;
+				}
+			}
 		}
-
-		/*
-		 * Otherwise, convert occurrences of the specified escape character to
-		 * '\', and double occurrences of '\' --- unless they immediately
-		 * follow an escape character!
-		 */
-		afterescape = false;
-		while (plen > 0)
+		else 
 		{
-			if (CHAREQ(p, plen, e, elen) && !afterescape)
+			/*
+			 * If specified escape is '\', just copy the pattern as-is.
+			 */
+			if (*e == '\\')
 			{
-				*r++ = '\\';
-				NextChar(p, plen);
-				afterescape = true;
+				memcpy(result, pat, VARSIZE_ANY(pat));
+				return result;
 			}
-			else if (*p == '\\')
+
+			/*
+			 * Otherwise, convert occurrences of the specified escape character to
+			 * '\', and double occurrences of '\' --- unless they immediately
+			 * follow an escape character!
+			 */
+			afterescape = false;
+			while (plen > 0)
 			{
-				*r++ = '\\';
-				if (!afterescape)
+				if (CHAREQ(p, plen, e, elen) && !afterescape)
+				{
 					*r++ = '\\';
-				NextChar(p, plen);
-				afterescape = false;
-			}
-			else
-			{
-				CopyAdvChar(r, p, plen);
-				afterescape = false;
+					NextChar(p, plen);
+					afterescape = true;
+				}
+				else if (*p == '\\')
+				{
+					*r++ = '\\';
+					if (!afterescape)
+						*r++ = '\\';
+					NextChar(p, plen);
+					afterescape = false;
+				}
+				else
+				{
+					CopyAdvChar(r, p, plen);
+					afterescape = false;
+				}
 			}
 		}
 	}

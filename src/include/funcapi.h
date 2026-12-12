@@ -357,4 +357,9 @@ extern int	extract_variadic_args(FunctionCallInfo fcinfo, int variadic_start,
 								  bool convert_unknown, Datum **args,
 								  Oid **types, bool **nulls);
 
+typedef void (*modify_RangeTblFunction_tupdesc_hook_type) (
+	char *funcname, Node *expr, TupleDesc *tupdesc);
+extern PGDLLEXPORT modify_RangeTblFunction_tupdesc_hook_type
+	modify_RangeTblFunction_tupdesc_hook;
+
 #endif							/* FUNCAPI_H */

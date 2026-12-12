@@ -34,9 +34,16 @@
 #include "utils/tuplestore.h"
 #include "utils/wait_event.h"
 
+tsql_has_pgstat_permissions_hook_type tsql_has_pgstat_permissions_hook = NULL;
+
 #define UINT32_ACCESS_ONCE(var)		 ((uint32)(*((volatile uint32 *)&(var))))
 
-#define HAS_PGSTAT_PERMISSIONS(role)	 (has_privs_of_role(GetUserId(), ROLE_PG_READ_ALL_STATS) || has_privs_of_role(GetUserId(), role))
+/*
+ * Additionally if the babelfishpg_tsql extension is loaded, and if the current
+ * session user is sysadmin of babelfish db or has the privileges of a role that
+ * has permissions to view pg stats, then such a user can also view pg stats.
+ */
+#define HAS_PGSTAT_PERMISSIONS(role)	 (has_privs_of_role(GetUserId(), ROLE_PG_READ_ALL_STATS) || has_privs_of_role(GetUserId(), role) || (tsql_has_pgstat_permissions_hook ? (*tsql_has_pgstat_permissions_hook)(role) : false))
 
 #define PG_STAT_GET_RELENTRY_INT64(stat)						\
 Datum															\
@@ -252,9 +259,9 @@ pg_stat_get_backend_idset(PG_FUNCTION_ARGS)
 	 * We recheck pgstat_fetch_stat_numbackends() each time through, just in
 	 * case the local status data has been refreshed since we started.  It's
 	 * plenty cheap enough if not.  If a refresh does happen, we'll likely
-	 * miss or duplicate some backend IDs, but we're content not to crash.
+	 * miss or duplicate some proc numbers, but we're content not to crash.
 	 * (Refreshing midway through such a query would be problematic usage
-	 * anyway, since the backend IDs we've already returned might no longer
+	 * anyway, since the proc numbers we've already returned might no longer
 	 * refer to extant sessions.)
 	 */
 	if (fctx[0] <= pgstat_fetch_stat_numbackends())

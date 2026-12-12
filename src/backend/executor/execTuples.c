@@ -86,6 +86,8 @@ const TupleTableSlotOps TTSOpsHeapTuple;
 const TupleTableSlotOps TTSOpsMinimalTuple;
 const TupleTableSlotOps TTSOpsBufferHeapTuple;
 
+/* Hook to update typmod of all the entries of a previously initialized tuple descriptor */
+ExecUpdateResultTypeTL_hook_type ExecUpdateResultTypeTL_hook = NULL;
 
 /*
  * TupleTableSlotOps implementations.
@@ -2103,6 +2105,9 @@ ExecInitResultTypeTL(PlanState *planstate)
 {
 	TupleDesc	tupDesc = ExecTypeFromTL(planstate->plan->targetlist);
 
+	if (ExecUpdateResultTypeTL_hook)
+		ExecUpdateResultTypeTL_hook(planstate, tupDesc);
+
 	planstate->ps_ResultTupleDesc = tupDesc;
 }
 
@@ -2420,7 +2425,8 @@ TupleDesc
 BlessTupleDesc(TupleDesc tupdesc)
 {
 	/* Did someone forget to call TupleDescFinalize()? */
-	Assert(tupdesc->firstNonCachedOffsetAttr >= 0);
+	if (tupdesc->firstNonCachedOffsetAttr < 0)
+		TupleDescFinalize(tupdesc);
 
 	if (tupdesc->tdtypeid == RECORDOID &&
 		tupdesc->tdtypmod < 0)

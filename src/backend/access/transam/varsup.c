@@ -36,6 +36,8 @@ static void VarsupShmemRequest(void *arg);
 /* pointer to variables struct in shared memory */
 TransamVariablesData *TransamVariables = NULL;
 
+GetNewObjectId_hook_type GetNewObjectId_hook = NULL;
+
 const ShmemCallbacks VarsupShmemCallbacks = {
 	.request_fn = VarsupShmemRequest,
 };
@@ -595,6 +597,9 @@ GetNewObjectId(void)
 		}
 	}
 
+	if (GetNewObjectId_hook)
+		GetNewObjectId_hook(TransamVariables);
+
 	/* If we run out of logged for use oids then we must log more */
 	if (TransamVariables->oidCount == 0)
 	{
@@ -610,6 +615,14 @@ GetNewObjectId(void)
 	LWLockRelease(OidGenLock);
 
 	return result;
+}
+
+/*
+ * Simple function to get VAR_OID_PREFETCH when needed outside of this file.
+ */
+int GetVarOidPrefetch(void)
+{
+	return VAR_OID_PREFETCH;
 }
 
 /*

@@ -26,8 +26,10 @@
 #include "access/spgist_private.h"
 #include "catalog/pg_type.h"
 #include "commands/defrem.h"
+#include "commands/extension.h"
 #include "commands/tablespace.h"
 #include "nodes/makefuncs.h"
+#include "parser/parser.h"
 #include "storage/lock.h"
 #include "utils/array.h"
 #include "utils/attoptcache.h"
@@ -625,6 +627,8 @@ static bool need_initialization = true;
 static void initialize_reloptions(void);
 static void parse_one_reloption(relopt_value *option, char *text_str,
 								int text_len, bool validate);
+
+pltsql_is_partitioned_table_reloptions_allowed_hook_type pltsql_is_partitioned_table_reloptions_allowed_hook = NULL;
 
 /*
  * Get the length of a string reloption (either default or the user-defined
@@ -1665,7 +1669,7 @@ extractRelOptions(HeapTuple tuple, TupleDesc tupdesc,
 }
 
 static void
-parseRelOptionsInternal(Datum options, bool validate,
+parseRelOptionsInternal(Datum options, bool validate, relopt_kind kind,
 						relopt_value *reloptions, int numoptions)
 {
 	ArrayType  *array = DatumGetArrayTypeP(options);
@@ -1704,6 +1708,25 @@ parseRelOptionsInternal(Datum options, bool validate,
 			p = strchr(s, '=');
 			if (p)
 				*p = '\0';
+
+			/*
+			 * Validate the complete name, never the prefix of a varlena.
+			 * ALTER can revalidate existing metadata in a PG session.
+			 * Check the catalog only for these dialect-specific names.
+			 */
+			if (p != NULL &&
+				((kind == RELOPT_KIND_ATTRIBUTE &&
+				  strcmp(s, "bbf_original_name") == 0) ||
+				 ((kind == RELOPT_KIND_HEAP || kind == RELOPT_KIND_VIEW ||
+				   kind == RELOPT_KIND_PARTITIONED) &&
+				  (strcmp(s, "bbf_original_rel_name") == 0 ||
+				   strcmp(s, "bbf_rel_create_date") == 0))) &&
+				OidIsValid(get_extension_oid("babelfishpg_tsql", true)))
+			{
+				pfree(s);
+				continue;
+			}
+
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg("unrecognized parameter \"%s\"", s)));
@@ -1771,7 +1794,7 @@ parseRelOptions(Datum options, bool validate, relopt_kind kind,
 
 	/* Done if no options */
 	if (DatumGetPointer(options) != NULL)
-		parseRelOptionsInternal(options, validate, reloptions, numoptions);
+		parseRelOptionsInternal(options, validate, kind, reloptions, numoptions);
 
 	*numrelopts = numoptions;
 	return reloptions;
@@ -1797,7 +1820,7 @@ parseLocalRelOptions(local_relopts *relopts, Datum options, bool validate)
 	}
 
 	if (options != (Datum) 0)
-		parseRelOptionsInternal(options, validate, values, nopts);
+		parseRelOptionsInternal(options, validate, RELOPT_KIND_LOCAL, values, nopts);
 
 	return values;
 }
@@ -2251,10 +2274,18 @@ bytea *
 partitioned_table_reloptions(Datum reloptions, bool validate)
 {
 	if (validate && reloptions)
+	{
+		/*
+		 * For babelfish partitioned table, allow usage of reloptions in TSQL dialect.
+		 */
+		if (pltsql_is_partitioned_table_reloptions_allowed_hook && pltsql_is_partitioned_table_reloptions_allowed_hook(reloptions))
+			return NULL;
+
 		ereport(ERROR,
 				errcode(ERRCODE_WRONG_OBJECT_TYPE),
 				errmsg("cannot specify storage parameters for a partitioned table"),
 				errhint("Specify storage parameters for its leaf partitions instead."));
+	}
 	return NULL;
 }
 

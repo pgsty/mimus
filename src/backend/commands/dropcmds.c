@@ -18,20 +18,26 @@
 #include "access/xact.h"
 #include "catalog/dependency.h"
 #include "catalog/namespace.h"
+#include "catalog/objectaccess.h"
 #include "catalog/objectaddress.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_proc.h"
 #include "commands/defrem.h"
+#include "commands/tablecmds.h"
 #include "miscadmin.h"
+#include "parser/parser.h"
 #include "parser/parse_type.h"
 #include "utils/acl.h"
 #include "utils/lsyscache.h"
+#include "utils/rel.h"
 
 
 static void does_not_exist_skipping(ObjectType objtype,
-									Node *object);
+						Node *object, Relation relation);
 static bool owningrel_does_not_exist_skipping(List *object,
-											  const char **msg, char **name);
+								  const char **msg, char **name);
+static bool owningrel_does_not_exist_skipping_by_relation(Relation relation, 
+								const char **msg, char **name);
 static bool schema_does_not_exist_skipping(List *object,
 										   const char **msg, char **name);
 static bool type_in_list_does_not_exist_skipping(List *typenames,
@@ -79,7 +85,7 @@ RemoveObjects(DropStmt *stmt)
 		if (!OidIsValid(address.objectId))
 		{
 			Assert(stmt->missing_ok);
-			does_not_exist_skipping(stmt->removeType, object);
+			does_not_exist_skipping(stmt->removeType, object, relation);
 			continue;
 		}
 
@@ -100,8 +106,11 @@ RemoveObjects(DropStmt *stmt)
 
 		/* Check permissions. */
 		namespaceId = get_object_namespace(&address);
-		if (!OidIsValid(namespaceId) ||
-			!object_ownercheck(NamespaceRelationId, namespaceId, GetUserId()))
+		if ((!OidIsValid(namespaceId) ||
+			!object_ownercheck(NamespaceRelationId, namespaceId, GetUserId())) &&
+			!(OidIsValid(namespaceId) && IS_BBF_DB_DDLADMIN(namespaceId)) &&
+			!(stmt->removeType == OBJECT_SCHEMA && IS_BBF_DB_DDLADMIN(address.objectId)) &&
+			!(relation != NULL && IS_BBF_DB_DDLADMIN(RelationGetNamespace(relation))))
 			check_object_ownership(GetUserId(), stmt->removeType, address,
 								   object, relation);
 
@@ -112,11 +121,23 @@ RemoveObjects(DropStmt *stmt)
 		if (OidIsValid(namespaceId) && isTempNamespace(namespaceId))
 			MyXactFlags |= XACT_FLAGS_ACCESSEDTEMPNAMESPACE;
 
-		/* Release any relcache reference count, but keep lock until commit. */
-		if (relation)
+		/* 
+		* Release any relcache reference count, but keep lock until commit. 
+		* Usually get_object_address() does not close a relation, but in tsql
+		* dialect, the get_object_address_trigger_tsql() closes the relation
+		* for the case of triggers. This is required for drop trigger to 
+		* function smoothly.
+		*/
+		if (relation && !(sql_dialect == SQL_DIALECT_TSQL &&
+				stmt->removeType == OBJECT_TRIGGER))
 			table_close(relation, NoLock);
 
 		add_exact_object_address(&address, objects);
+
+		if (object_access_hook && (stmt->removeType == OBJECT_FUNCTION) && sql_dialect == SQL_DIALECT_TSQL)
+		{
+			InvokeObjectDropHook(ProcedureRelationId, address.objectId, -1);
+		}
 	}
 
 	/* Here we really delete them. */
@@ -153,6 +174,25 @@ owningrel_does_not_exist_skipping(List *object, const char **msg, char **name)
 		*msg = gettext_noop("relation \"%s\" does not exist, skipping");
 		*name = NameListToString(parent_object);
 
+		return true;
+	}
+
+	return false;
+}
+
+static bool
+owningrel_does_not_exist_skipping_by_relation(Relation relation, const char **msg, char **name)
+{
+	if (!relation)
+	{
+		*msg = gettext_noop("relation does not exist, skipping");
+		return true;
+	}
+
+	if (!OidIsValid(RelationGetRelid(relation)))
+	{
+		*msg = gettext_noop("relation \"%s\" does not exist, skipping");
+		*name = RelationGetRelationName(relation);
 		return true;
 	}
 
@@ -240,7 +280,7 @@ type_in_list_does_not_exist_skipping(List *typenames, const char **msg,
  * get_object_address() in RemoveObjects would have thrown an ERROR.
  */
 static void
-does_not_exist_skipping(ObjectType objtype, Node *object)
+does_not_exist_skipping(ObjectType objtype, Node *object, Relation relation)
 {
 	const char *msg = NULL;
 	char	   *name = NULL;
@@ -410,7 +450,15 @@ does_not_exist_skipping(ObjectType objtype, Node *object)
 			}
 			break;
 		case OBJECT_TRIGGER:
-			if (!owningrel_does_not_exist_skipping(castNode(List, object), &msg, &name))
+			if (sql_dialect == SQL_DIALECT_TSQL && 
+				!owningrel_does_not_exist_skipping_by_relation(relation, &msg, &name))
+			{
+				msg = gettext_noop("trigger \"%s\" does not exist, skipping");
+				name = strVal(llast(castNode(List, object)));
+			}
+			else
+			if (sql_dialect != SQL_DIALECT_TSQL &&
+				!owningrel_does_not_exist_skipping(castNode(List, object), &msg, &name))
 			{
 				msg = gettext_noop("trigger \"%s\" for relation \"%s\" does not exist, skipping");
 				name = strVal(llast(castNode(List, object)));

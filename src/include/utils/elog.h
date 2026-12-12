@@ -480,6 +480,9 @@ pg_noreturn extern void pg_re_throw(void);
 extern char *GetErrorContextStack(void);
 extern bool HaveCompleteError(void);
 
+/* libpq function for sending messages to client */
+extern void send_message_to_frontend(ErrorData *edata);
+
 /* Hook for intercepting messages before they are sent to the server log */
 typedef void (*emit_log_hook_type) (ErrorData *edata);
 extern PGDLLIMPORT emit_log_hook_type emit_log_hook;
@@ -536,4 +539,5 @@ extern void write_jsonlog(ErrorData *edata);
 extern void write_stderr(const char *fmt, ...) pg_attribute_printf(1, 2);
 extern void vwrite_stderr(const char *fmt, va_list ap) pg_attribute_printf(1, 0);
 
+extern bool error_stack_full(void);
 #endif							/* ELOG_H */

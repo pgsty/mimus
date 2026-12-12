@@ -46,6 +46,7 @@
 #include "executor/instrument_node.h"
 #include "pgstat.h"
 #include "port/pg_bitutils.h"
+#include "parser/parser.h"
 #include "storage/lmgr.h"
 #include "storage/predicate.h"
 #include "storage/proc.h"
@@ -54,6 +55,7 @@
 #include "utils/datum.h"
 #include "utils/injection_point.h"
 #include "utils/inval.h"
+#include "utils/queryenvironment.h"
 #include "utils/spccache.h"
 #include "utils/syscache.h"
 
@@ -589,7 +591,8 @@ page_collect_tuples(HeapScanDesc scan, Snapshot snapshot,
 	if (all_visible)
 		nvis = ntup;
 	else
-		nvis = HeapTupleSatisfiesMVCCBatch(snapshot, buffer,
+		nvis = HeapTupleSatisfiesMVCCBatch(scan->rs_base.rs_rd,
+										   snapshot, buffer,
 										   ntup,
 										   &batchmvcc,
 										   scan->rs_vistuples);
@@ -1021,7 +1024,8 @@ continue_page:
 			tuple->t_len = ItemIdGetLength(lpp);
 			ItemPointerSet(&(tuple->t_self), scan->rs_cblock, lineoff);
 
-			visible = HeapTupleSatisfiesVisibility(tuple,
+			visible = HeapTupleSatisfiesVisibility(scan->rs_base.rs_rd,
+												   tuple,
 												   scan->rs_base.rs_snapshot,
 												   scan->rs_cbuf);
 
@@ -1750,7 +1754,10 @@ heap_fetch(Relation relation,
 	/*
 	 * check tuple visibility, then release lock
 	 */
-	valid = HeapTupleSatisfiesVisibility(tuple, snapshot, buffer);
+	valid = HeapTupleSatisfiesVisibility(relation,
+										 tuple,
+										 snapshot,
+										 buffer);
 
 	if (valid)
 		PredicateLockTID(relation, &(tuple->t_self), snapshot,
@@ -1877,7 +1884,8 @@ heap_get_latest_tid(TableScanDesc sscan,
 		 * Check tuple visibility; if visible, set it as the new result
 		 * candidate.
 		 */
-		valid = HeapTupleSatisfiesVisibility(&tp, snapshot, buffer);
+		valid = HeapTupleSatisfiesVisibility(relation, &tp, snapshot, buffer);
+
 		HeapCheckForSerializableConflictOut(valid, relation, &tp, buffer, snapshot);
 		if (valid)
 			*tid = ctid;
@@ -2839,7 +2847,7 @@ l1:
 		LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
 	}
 
-	result = HeapTupleSatisfiesUpdate(&tp, cid, buffer);
+	result = HeapTupleSatisfiesUpdate(relation, &tp, cid, buffer);
 
 	if (result == TM_Invisible)
 	{
@@ -2977,7 +2985,7 @@ l1:
 	if (crosscheck != InvalidSnapshot && result == TM_Ok)
 	{
 		/* Perform additional check for transaction-snapshot mode RI updates */
-		if (!HeapTupleSatisfiesVisibility(&tp, crosscheck, buffer))
+		if (!HeapTupleSatisfiesVisibility(relation, &tp, crosscheck, buffer))
 			result = TM_Updated;
 	}
 
@@ -3512,7 +3520,7 @@ heap_update(Relation relation, const ItemPointerData *otid, HeapTuple newtup,
 l2:
 	checked_lockers = false;
 	locker_remains = false;
-	result = HeapTupleSatisfiesUpdate(&oldtup, cid, buffer);
+	result = HeapTupleSatisfiesUpdate(relation, &oldtup, cid, buffer);
 
 	/* see below about the "no wait" case */
 	Assert(result != TM_BeingModified || wait);
@@ -3727,7 +3735,7 @@ l2:
 	if (crosscheck != InvalidSnapshot && result == TM_Ok)
 	{
 		/* Perform additional check for transaction-snapshot mode RI updates */
-		if (!HeapTupleSatisfiesVisibility(&oldtup, crosscheck, buffer))
+		if (!HeapTupleSatisfiesVisibility(relation, &oldtup, crosscheck, buffer))
 			result = TM_Updated;
 	}
 
@@ -4824,7 +4832,7 @@ heap_lock_tuple(Relation relation, HeapTuple tuple,
 	tuple->t_tableOid = RelationGetRelid(relation);
 
 l3:
-	result = HeapTupleSatisfiesUpdate(tuple, cid, *buffer);
+	result = HeapTupleSatisfiesUpdate(relation, tuple, cid, *buffer);
 
 	if (result == TM_Invisible)
 	{
@@ -6662,7 +6670,7 @@ heap_inplace_lock(Relation relation,
 	 * - don't try to continue even if the updater aborts: likewise
 	 * - no crosscheck
 	 */
-	result = HeapTupleSatisfiesUpdate(&oldtup, GetCurrentCommandId(false),
+	result = HeapTupleSatisfiesUpdate(relation, &oldtup, GetCurrentCommandId(false),
 									  buffer);
 
 	if (result == TM_Invisible)
@@ -6764,7 +6772,7 @@ heap_inplace_update_and_unlock(Relation relation,
 							   HeapTuple oldtup, HeapTuple tuple,
 							   Buffer buffer)
 {
-	HeapTupleHeader htup = oldtup->t_data;
+	HeapTupleHeader htup;
 	uint32		oldlen;
 	uint32		newlen;
 	char	   *dst;
@@ -6773,6 +6781,22 @@ heap_inplace_update_and_unlock(Relation relation,
 	SharedInvalidationMessage *invalMessages = NULL;
 	bool		RelcacheInitFileInval = false;
 
+	/*
+	 * For now, we don't allow parallel updates.  Unlike a regular update,
+	 * this should never create a combo CID, so it might be possible to relax
+	 * this restriction, but not without more thought and testing.  It's not
+	 * clear that it would be useful, anyway.
+	 */
+	if (IsInParallelMode())
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TRANSACTION_STATE),
+				 errmsg("cannot update tuples during a parallel operation")));
+
+	/* Don't proceed further if the tuple is for an ENR. We just update there.*/
+	if (ENRUpdateTuple(relation, tuple))
+		return;
+
+	htup = oldtup->t_data;
 	Assert(ItemPointerEquals(&oldtup->t_self, &tuple->t_self));
 	oldlen = oldtup->t_len - htup->t_hoff;
 	newlen = tuple->t_len - tuple->t_data->t_hoff;
@@ -9528,7 +9552,7 @@ HeapCheckForSerializableConflictOut(bool visible, Relation relation,
 	 * been concurrently updated (by a separate transaction), the xmin of the
 	 * tuple will be used -- not the updater's xid.
 	 */
-	htsvResult = HeapTupleSatisfiesVacuum(tuple, TransactionXmin, buffer);
+	htsvResult = HeapTupleSatisfiesVacuum(relation, tuple, TransactionXmin, buffer);
 	switch (htsvResult)
 	{
 		case HEAPTUPLE_LIVE:

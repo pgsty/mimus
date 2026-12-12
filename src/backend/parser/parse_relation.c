@@ -28,6 +28,8 @@
 #include "parser/parse_relation.h"
 #include "parser/parse_type.h"
 #include "parser/parsetree.h"
+#include "parser/parser.h"   /* SQL_DIALECT_TSQL */
+#include "parser/scansup.h"  /* downcase_identifier */
 #include "storage/lmgr.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
@@ -71,6 +73,8 @@ typedef struct
 
 #define MAX_FUZZY_DISTANCE				3
 
+find_attr_by_name_from_relation_hook_type
+	find_attr_by_name_from_relation_hook = NULL;
 
 static ParseNamespaceItem *scanNameSpaceForRefname(ParseState *pstate,
 												   const char *refname,
@@ -849,7 +853,16 @@ scanRTEForColumn(ParseState *pstate, RangeTblEntry *rte,
 	int			result = InvalidAttrNumber;
 	int			attnum = 0;
 	ListCell   *c;
+	char       *refname = NULL;
+	int        reflen = 0;
 
+	if (sql_dialect == SQL_DIALECT_TSQL
+		&& pltsql_case_insensitive_identifiers)
+	{
+		refname = downcase_identifier(colname, strlen(colname), false, false);
+		reflen = strlen(refname);
+	}
+	
 	/*
 	 * Scan the user column names (or aliases) for a match. Complain if
 	 * multiple matches.
@@ -866,9 +879,24 @@ scanRTEForColumn(ParseState *pstate, RangeTblEntry *rte,
 	foreach(c, eref->colnames)
 	{
 		const char *attcolname = strVal(lfirst(c));
+		bool matches;
 
 		attnum++;
-		if (strcmp(attcolname, colname) == 0)
+		matches = false;
+		
+		if (sql_dialect == SQL_DIALECT_TSQL
+			&& pltsql_case_insensitive_identifiers)
+		{
+			if (strlen(attcolname) != reflen)
+				continue;
+			
+			if (strcmp(downcase_identifier(attcolname, reflen, false, false), refname) == 0)
+				matches = true;
+		}
+		else if (strcmp(attcolname, colname) == 0)
+			matches = true;
+		
+		if (matches)
 		{
 			if (result)
 				ereport(ERROR,
@@ -1307,7 +1335,16 @@ chooseScalarFunctionAlias(Node *funcexpr, char *funcname,
 	{
 		pname = get_func_result_name(((FuncExpr *) funcexpr)->funcid);
 		if (pname)
+		{
+			/*
+			 * TupleDescInitEntry below clips this to a plain NAMEDATALEN-1
+			 * prefix, so apply the scanner's MD5-truncation here to keep
+			 * name-based lookups consistent.
+			 */
+			if (sql_dialect == SQL_DIALECT_TSQL && strlen(pname) >= NAMEDATALEN)
+				truncate_identifier(pname, strlen(pname), false);
 			return pname;
+		}
 	}
 
 	/*
@@ -1466,10 +1503,19 @@ parserOpenTable(ParseState *pstate, const RangeVar *relation, LOCKMODE lockmode)
 	if (rel == NULL)
 	{
 		if (relation->schemaname)
+		{
+			if (sql_dialect == SQL_DIALECT_TSQL && remove_db_name_in_schema_hook){
+				const char *schema_name = (*remove_db_name_in_schema_hook)(relation->schemaname, "sch");
+				ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_TABLE),
+					 errmsg("relation \"%s.%s\" does not exist",
+							schema_name, relation->relname)));
+			} else
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_TABLE),
 					 errmsg("relation \"%s.%s\" does not exist",
 							relation->schemaname, relation->relname)));
+		}
 		else
 		{
 			/*
@@ -2508,6 +2554,7 @@ addRangeTableEntryForENR(ParseState *pstate,
 						 bool inFromCl)
 {
 	RangeTblEntry *rte = makeNode(RangeTblEntry);
+	RTEPermissionInfo *perminfo = NULL;
 	Alias	   *alias = rv->alias;
 	char	   *refname = alias ? alias->aliasname : rv->relname;
 	EphemeralNamedRelationMetadata enrmd;
@@ -2522,6 +2569,16 @@ addRangeTableEntryForENR(ParseState *pstate,
 	{
 		case ENR_NAMED_TUPLESTORE:
 			rte->rtekind = RTE_NAMEDTUPLESTORE;
+			rte->inh = false;
+			break;
+
+		case ENR_TSQL_TEMP:
+			rte->inh = rv->inh;
+			rte->rtekind = RTE_RELATION;
+			rte->relid = enrmd->reliddesc;
+			rte->rellockmode = isLockedRefname(pstate, refname) ? RowShareLock : AccessShareLock;
+			perminfo = addRTEPermissionInfo(&pstate->p_rteperminfos, rte);
+			perminfo->requiredPerms = ACL_SELECT;
 			break;
 
 		default:
@@ -2593,7 +2650,7 @@ addRangeTableEntryForENR(ParseState *pstate,
 	 * Build a ParseNamespaceItem, but don't add it to the pstate's namespace
 	 * list --- caller must do that if appropriate.
 	 */
-	return buildNSItemFromTupleDesc(rte, list_length(pstate->p_rtable), NULL,
+	return buildNSItemFromTupleDesc(rte, list_length(pstate->p_rtable), perminfo,
 									tupdesc);
 }
 
@@ -3611,6 +3668,15 @@ int
 attnameAttNum(Relation rd, const char *attname, bool sysColOK)
 {
 	int			i;
+
+	/*
+	 * In T-SQL, we need to compare downcased attribute names
+	 * in addition to the original names
+	 */
+	if (sql_dialect == SQL_DIALECT_TSQL
+		&& pltsql_case_insensitive_identifiers
+		&& find_attr_by_name_from_relation_hook)
+		return (*find_attr_by_name_from_relation_hook)(rd, attname, sysColOK);
 
 	for (i = 0; i < RelationGetNumberOfAttributes(rd); i++)
 	{

@@ -71,10 +71,12 @@
 #include "commands/trigger.h"
 #include "foreign/foreign.h"
 #include "funcapi.h"
+#include "libpq/libpq-be.h"
 #include "miscadmin.h"
 #include "parser/parse_func.h"
 #include "parser/parse_oper.h"
 #include "parser/parse_type.h"
+#include "parser/parser.h"
 #include "rewrite/rewriteSupport.h"
 #include "storage/large_object.h"
 #include "storage/lmgr.h"
@@ -893,7 +895,8 @@ static void getOpFamilyIdentity(StringInfo buffer, Oid opfid, List **object,
 								bool missing_ok);
 static void getRelationIdentity(StringInfo buffer, Oid relid, List **object,
 								bool missing_ok);
-
+								
+get_trigger_object_address_hook_type  get_trigger_object_address_hook = NULL;
 /*
  * Translate an object name and arguments (as passed by the parser) to an
  * ObjectAddress.
@@ -975,7 +978,18 @@ get_object_address(ObjectType objtype, Node *object,
 											   missing_ok);
 				break;
 			case OBJECT_RULE:
+				address = get_object_address_relobject(objtype, castNode(List, object),
+													   &relation, missing_ok);
+				break;
 			case OBJECT_TRIGGER:
+				if(get_trigger_object_address_hook && MyProcPort && MyProcPort->is_tds_conn && sql_dialect == SQL_DIALECT_TSQL){
+						address = (*get_trigger_object_address_hook)(castNode(List, object),
+															&relation, missing_ok,false);
+				}
+				else
+					address = get_object_address_relobject(objtype, castNode(List, object),
+													   &relation, missing_ok);
+				break;
 			case OBJECT_TABCONSTRAINT:
 			case OBJECT_POLICY:
 				address = get_object_address_relobject(objtype, castNode(List, object),
@@ -1444,8 +1458,8 @@ get_object_address_relobject(ObjectType objtype, List *object,
 	if (nnames < 2)
 		ereport(ERROR,
 				(errcode(ERRCODE_SYNTAX_ERROR),
-				 errmsg("must specify relation and object name")));
-
+ 				 errmsg("must specify relation and object name")));
+	
 	/* Extract relation name and open relation. */
 	relname = list_copy_head(object, nnames - 1);
 	relation = table_openrv_extended(makeRangeVarFromNameList(relname),
@@ -1500,7 +1514,6 @@ get_object_address_relobject(ObjectType objtype, List *object,
 	*relp = relation;
 	return address;
 }
-
 /*
  * Find the ObjectAddress for an attribute.
  */

@@ -61,13 +61,16 @@
 #include "access/tupconvert.h"
 #include "access/xact.h"
 #include "commands/trigger.h"
+#include "commands/defrem.h"
 #include "executor/execPartition.h"
 #include "executor/executor.h"
 #include "executor/instrument.h"
 #include "executor/nodeModifyTable.h"
+#include "executor/tstoreReceiver.h"
 #include "foreign/fdwapi.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
+#include "parser/parser.h"
 #include "optimizer/optimizer.h"
 #include "pgstat.h"
 #include "rewrite/rewriteHandler.h"
@@ -976,6 +979,17 @@ ExecInsert(ModifyTableContext *context,
 		if (!ExecIRInsertTriggers(estate, resultRelInfo, slot))
 			return NULL;		/* "do nothing" */
 	}
+	else if (sql_dialect == SQL_DIALECT_TSQL && resultRelInfo->ri_TrigDesc &&
+		resultRelInfo->ri_TrigDesc->trig_insert_instead_statement && 
+		bbfViewHasInsteadofTrigger_hook && (bbfViewHasInsteadofTrigger_hook)(resultRelationDesc, CMD_INSERT) &&
+		isTsqlInsteadofTriggerExecution(estate, resultRelInfo, TRIGGER_EVENT_INSERT))
+	{
+		ExecIRInsertTriggersTSQL(estate, resultRelInfo, slot, mtstate->mt_transition_capture);
+		// if it's a statement level IOT trigger, only get the transition table
+		if (canSetTag)
+			(estate->es_processed)++;
+		return NULL;
+	}
 	else if (resultRelInfo->ri_FdwRoutine)
 	{
 		/*
@@ -1728,6 +1742,18 @@ ExecDelete(ModifyTableContext *context,
 	if (!ExecDeletePrologue(context, resultRelInfo, tupleid, oldtuple,
 							epqreturnslot, tmresult))
 		return NULL;
+
+	if (resultRelInfo->ri_TrigDesc &&
+		resultRelInfo->ri_TrigDesc->trig_delete_instead_statement &&
+		sql_dialect == SQL_DIALECT_TSQL &&
+		bbfViewHasInsteadofTrigger_hook && (bbfViewHasInsteadofTrigger_hook)(resultRelationDesc, CMD_DELETE) &&
+		isTsqlInsteadofTriggerExecution(estate, resultRelInfo, TRIGGER_EVENT_DELETE))
+	{
+		ExecIRDeleteTriggersTSQL(estate, resultRelInfo, tupleid, oldtuple, context->mtstate->mt_transition_capture);
+		if (canSetTag)
+			(estate->es_processed)++;
+		return NULL;
+	}
 
 	/* INSTEAD OF ROW DELETE Triggers */
 	if (resultRelInfo->ri_TrigDesc &&
@@ -2812,6 +2838,17 @@ ExecUpdate(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 										   SnapshotAny,
 										   oldSlot))
 			elog(ERROR, "failed to re-fetch tuple updated during trigger execution");
+	}
+
+	if (resultRelInfo->ri_TrigDesc &&
+		resultRelInfo->ri_TrigDesc->trig_update_instead_statement &&
+		sql_dialect == SQL_DIALECT_TSQL && bbfViewHasInsteadofTrigger_hook && (bbfViewHasInsteadofTrigger_hook)(resultRelationDesc, CMD_UPDATE) &&
+		isTsqlInsteadofTriggerExecution(estate, resultRelInfo, TRIGGER_EVENT_INSTEAD))
+	{
+		ExecIRUpdateTriggersTSQL(estate, resultRelInfo, tupleid, oldtuple, slot, context->mtstate->mt_transition_capture);
+		if (canSetTag)
+			(estate->es_processed)++;
+		return NULL;
 	}
 
 	/* INSTEAD OF ROW UPDATE Triggers */
@@ -4640,6 +4677,53 @@ fireBSTriggers(ModifyTableState *node)
 }
 
 /*
+ * Process INSTEAD OF EACH STATEMENT triggers
+ */
+static IOTState
+fireISTriggers(ModifyTableState *node)
+{
+	ModifyTable *plan = (ModifyTable *) node->ps.plan;
+	ResultRelInfo *resultRelInfo = node->resultRelInfo;
+	IOTState ret =IOT_UNKNOWN;
+
+	/*
+	 * If the node modifies a partitioned table, we must fire its triggers.
+	 * Note that in that case, node->resultRelInfo points to the first leaf
+	 * partition, not the root table.
+	 */
+	if (node->rootResultRelInfo != NULL)
+		resultRelInfo = node->rootResultRelInfo;
+
+	switch (node->operation)
+	{
+		case CMD_INSERT:
+			ret = ExecISInsertTriggers(node->ps.state, resultRelInfo, node->mt_transition_capture);
+			if (plan->onConflictAction == ONCONFLICT_UPDATE)
+				ret = ExecISUpdateTriggers(node->ps.state,
+									 resultRelInfo, node->mt_transition_capture);
+			break;
+		case CMD_UPDATE:
+			ret = ExecISUpdateTriggers(node->ps.state, resultRelInfo, node->mt_transition_capture);
+			break;
+		case CMD_DELETE:
+			ret = ExecISDeleteTriggers(node->ps.state, resultRelInfo, node->mt_transition_capture);
+			break;
+		case CMD_MERGE:
+			/*
+			 * T-SQL INSTEAD OF triggers are not supported on MERGE yet;
+			 * per-action row/statement triggers fire through the regular
+			 * PG MERGE paths.
+			 */
+			ret = IOT_NOT_REQUIRED;
+			break;
+		default:
+			elog(ERROR, "unknown operation");
+			break;
+	}
+	return ret;
+}
+
+/*
  * Process AFTER EACH STATEMENT triggers
  */
 static void
@@ -4836,7 +4920,7 @@ ExecModifyTable(PlanState *pstate)
 	context.estate = estate;
 
 	/*
-	 * Fetch rows from subplan, and execute the required table modification
+	 * Fetch rows from subplan(s), and execute the required table modification
 	 * for each row.
 	 */
 	for (;;)
@@ -4857,6 +4941,13 @@ ExecModifyTable(PlanState *pstate)
 		if (pstate->ps_ExprContext)
 			ResetExprContext(pstate->ps_ExprContext);
 
+		if (sql_dialect == SQL_DIALECT_TSQL && check_rowcount_hook &&
+			 check_rowcount_hook(estate->es_processed))
+		{
+			slot = NULL;
+			break;
+		}
+
 		/*
 		 * If there is a pending MERGE ... WHEN NOT MATCHED [BY TARGET] action
 		 * to execute, do so now --- see the comments in ExecMerge().
@@ -4867,7 +4958,7 @@ ExecModifyTable(PlanState *pstate)
 			context.cpDeletedSlot = NULL;
 
 			slot = ExecMergeNotMatched(&context, node->resultRelInfo,
-									   node->canSetTag);
+								   node->canSetTag);
 
 			/* Clear the pending action */
 			node->mt_merge_pending_not_matched = NULL;
@@ -5190,6 +5281,25 @@ ExecModifyTable(PlanState *pstate)
 	if (estate->es_insert_pending_result_relations != NIL)
 		ExecPendingInserts(estate);
 
+	/* Try to see if IOT exists on the action. fireISTriggers() should return
+	 * IOT_NOT_REQUIRED if there does not exist on the relation and action.
+	 * Otherwise, this should fire the IOT or recognize the IOT has already been
+	 * fired.
+	 *
+	 * IOT should be fired after execution is done
+	 */
+	if (node->fireISTriggers == IOT_NOT_FIRED && sql_dialect == SQL_DIALECT_TSQL)
+	{
+		node->fireISTriggers = fireISTriggers(node);
+	}
+
+	/* If IOT is already fired, bail out */
+	if (node->fireISTriggers == IOT_FIRED)
+	{
+		node->mt_done = true;
+		return NULL;
+	}
+
 	/*
 	 * We're done, but fire AFTER STATEMENT triggers before exiting.
 	 */
@@ -5432,6 +5542,7 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 	EvalPlanQualInit(&mtstate->mt_epqstate, estate, NULL, NIL,
 					 node->epqParam, resultRelations);
 	mtstate->fireBSTriggers = true;
+	mtstate->fireISTriggers = IOT_NOT_FIRED;
 
 	/*
 	 * Build state for collecting transition tuples.  This requires having a

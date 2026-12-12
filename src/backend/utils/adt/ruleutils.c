@@ -339,6 +339,9 @@ static const char *const query_getviewrule = "SELECT * FROM pg_catalog.pg_rewrit
 /* GUC parameters */
 bool		quote_all_identifiers = false;
 
+print_pltsql_function_arguments_hook_type print_pltsql_function_arguments_hook = NULL;
+pltsql_substitute_simple_column_names_hook_type pltsql_substitute_simple_column_names_hook = NULL;
+
 
 /* ----------
  * Local functions
@@ -3318,6 +3321,11 @@ print_function_arguments(StringInfo buf, HeapTuple proctup,
 	ListCell   *nextargdefault = NULL;
 	int			i;
 
+	if (is_pltsql_language_oid(proc->prolang) &&
+		print_pltsql_function_arguments_hook)
+		return print_pltsql_function_arguments_hook(buf, proctup,
+								print_table_args, print_defaults);
+
 	numargs = get_func_arg_info(proctup,
 								&argtypes, &argnames, &argmodes);
 
@@ -4123,7 +4131,11 @@ set_simple_column_names(deparse_namespace *dpns)
 		deparse_columns *colinfo = (deparse_columns *) lfirst(lc2);
 
 		if (rte->rtekind != RTE_JOIN)
+		{
 			set_relation_column_names(dpns, rte, colinfo);
+			if (pltsql_substitute_simple_column_names_hook)
+				pltsql_substitute_simple_column_names_hook(rte, colinfo->colnames, colinfo->num_cols);
+		}
 	}
 }
 
@@ -13391,7 +13403,7 @@ generate_relation_name(Oid relid, List *namespaces)
 	if (!need_qual)
 		need_qual = !RelationIsVisible(relid);
 
-	if (need_qual)
+	if (need_qual || sql_dialect == SQL_DIALECT_TSQL)
 		nspname = get_namespace_name_or_temp(reltup->relnamespace);
 	else
 		nspname = NULL;

@@ -45,6 +45,7 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "parser/parse_collate.h"
+#include "parser/parser.h"      /* only needed for GUC variables */
 #include "utils/lsyscache.h"
 
 
@@ -88,6 +89,7 @@ static void assign_ordered_set_collations(Aggref *aggref,
 static void assign_hypothetical_collations(Aggref *aggref,
 										   assign_collations_context *loccontext);
 
+avoid_collation_override_hook_type avoid_collation_override_hook = NULL;
 
 /*
  * assign_query_collations()
@@ -408,7 +410,7 @@ assign_collations_walker(Node *node, assign_collations_context *context)
 				if (OidIsValid(typcollation))
 				{
 					/* Node's result type is collatable. */
-					if (typcollation == DEFAULT_COLLATION_OID)
+					if (typcollation == CLUSTER_COLLATION_OID())
 					{
 						/* Collation state bubbles up from child. */
 						collation = loccontext.collation;
@@ -707,6 +709,7 @@ assign_collations_walker(Node *node, assign_collations_context *context)
 				 * Now figure out what collation to assign to this node.
 				 */
 				typcollation = get_typcollation(exprType(node));
+
 				if (OidIsValid(typcollation))
 				{
 					/* Node's result is collatable; what about its input? */
@@ -722,7 +725,7 @@ assign_collations_walker(Node *node, assign_collations_context *context)
 						/*
 						 * Collatable output produced without any collatable
 						 * input.  Use the type's collation (which is usually
-						 * DEFAULT_COLLATION_OID, but might be different for a
+						 * CLUSTER_COLLATION_OID(), but might be different for a
 						 * domain).
 						 */
 						collation = typcollation;
@@ -745,7 +748,19 @@ assign_collations_walker(Node *node, assign_collations_context *context)
 				 */
 				if (strength == COLLATE_CONFLICT)
 					exprSetCollation(node, InvalidOid);
-				else
+				/*
+				 * If target datatype is sys."varchar" or sys."bpchar" and if we have already set the collation then 
+				 * we do not want to override the collation info.
+				 * We need to do this because 1. we check chars length of input string in database encoding for 
+				 * pg_catalog."varchar" or pg_catalog."bpchar" and 2. we need to check byte length of input string for 
+				 * sys."varchar" or sys."bpchar".
+				 * Now, we need to be aware of the collation in order to calculate the byte length
+				 * so we are preserving details of the collation here.
+				 */
+				else if (!(nodeTag(node) == T_FuncExpr && 
+						 OidIsValid(((FuncExpr *) node)->funccollid) &&
+						 avoid_collation_override_hook &&
+						 avoid_collation_override_hook(((FuncExpr *) node)->funcid)))
 					exprSetCollation(node, collation);
 
 				/*
@@ -816,14 +831,14 @@ merge_collation_state(Oid collation,
 					/*
 					 * Non-default implicit collation always beats default.
 					 */
-					if (context->collation == DEFAULT_COLLATION_OID)
+					if (context->collation == CLUSTER_COLLATION_OID())
 					{
 						/* Override previous parent state */
 						context->collation = collation;
 						context->strength = strength;
 						context->location = location;
 					}
-					else if (collation != DEFAULT_COLLATION_OID)
+					else if (collation != CLUSTER_COLLATION_OID())
 					{
 						/*
 						 * Oops, we have a conflict.  We cannot throw error

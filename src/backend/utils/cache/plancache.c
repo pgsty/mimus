@@ -78,6 +78,8 @@
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
+plansource_complete_hook_type plansource_complete_hook = NULL;
+plansource_revalidate_hook_type plansource_revalidate_hook = NULL;
 
 /*
  * This is the head of the backend's list of "saved" CachedPlanSources (i.e.,
@@ -253,6 +255,7 @@ CreateCachedPlan(const RawStmt *raw_parse_tree,
 	plansource->total_custom_cost = 0;
 	plansource->num_generic_plans = 0;
 	plansource->num_custom_plans = 0;
+	plansource->pltsql_plan_info = NIL;
 
 	MemoryContextSwitchTo(oldcxt);
 
@@ -352,6 +355,7 @@ CreateOneShotCachedPlan(RawStmt *raw_parse_tree,
 	plansource->total_custom_cost = 0;
 	plansource->num_generic_plans = 0;
 	plansource->num_custom_plans = 0;
+	plansource->pltsql_plan_info = NIL;
 
 	return plansource;
 }
@@ -503,10 +507,14 @@ CompleteCachedPlan(CachedPlanSource *plansource,
 	{
 		MemoryContextSwitchTo(source_context);
 		plansource->resultDesc = CreateTupleDescCopy(plansource->resultDesc);
+		if (plansource_complete_hook)
+			(*plansource_complete_hook) (plansource);
 		MemoryContextSwitchTo(oldcxt);
 	}
 #else
 	plansource->resultDesc = PlanCacheComputeResultDesc(querytree_list);
+	if (plansource_complete_hook)
+		(* plansource_complete_hook) (plansource);
 	MemoryContextSwitchTo(oldcxt);
 #endif
 
@@ -741,6 +749,15 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 		(plansource->rewriteRoleId != GetUserId() ||
 		 plansource->rewriteRowSecurity != row_security))
 		plansource->is_valid = false;
+
+	/*
+	 * Call revalidation plan hook.
+	 */
+	if (plansource->is_valid && plansource_revalidate_hook)
+	{
+		if (!(* plansource_revalidate_hook) (plansource))
+			plansource->is_valid = false;
+	}
 
 	/*
 	 * If the query is currently valid, acquire locks on the referenced
@@ -1757,6 +1774,8 @@ CopyCachedPlan(CachedPlanSource *plansource)
 	newsource->total_custom_cost = plansource->total_custom_cost;
 	newsource->num_generic_plans = plansource->num_generic_plans;
 	newsource->num_custom_plans = plansource->num_custom_plans;
+
+	newsource->pltsql_plan_info = copyObject(plansource->pltsql_plan_info);
 
 	MemoryContextSwitchTo(oldcxt);
 

@@ -50,6 +50,7 @@
 #include "utils/memutils.h"
 #include "utils/ps_status.h"
 #include "utils/resowner.h"
+#include "utils/queryenvironment.h"
 
 
 /* GUC variables */
@@ -107,6 +108,44 @@ static const LOCKMASK LockConflicts[] = {
 
 };
 
+/*
+ * LOCKMODE conflict map for TSQL-style application locks.
+ * NB: we reuse and map some of the existing LOCKMODE in PG to the
+ * application lock modes so we don't have to add more LOCKMODE bits.
+ */
+static const LOCKMASK AppLockConflicts[] = {
+	0,
+
+	/* AccessShareLock */
+	0,
+
+	/* (PG) RowShareLock -> (TSQL) IntentShared */
+	LOCKBIT_ON(ExclusiveLock),
+
+	/* (PG) RowExclusiveLock -> (TSQL) IntentExclusive */
+	LOCKBIT_ON(ShareLock) | LOCKBIT_ON(ShareUpdateExclusiveLock) |
+	LOCKBIT_ON(ExclusiveLock),
+
+	/* (PG) ShareUpdateExclusiveLock -> (TSQL) Update */
+	LOCKBIT_ON(ShareUpdateExclusiveLock) |
+	LOCKBIT_ON(RowExclusiveLock) | LOCKBIT_ON(ExclusiveLock),
+
+	/* ShareLock */
+	LOCKBIT_ON(RowExclusiveLock) | LOCKBIT_ON(ExclusiveLock),
+
+	/* ShareRowExclusiveLock */
+	0,
+
+	/* ExclusiveLock */
+	LOCKBIT_ON(RowShareLock) |
+	LOCKBIT_ON(RowExclusiveLock) | LOCKBIT_ON(ShareUpdateExclusiveLock) |
+	LOCKBIT_ON(ShareLock) |	LOCKBIT_ON(ExclusiveLock),
+
+	/* AccessExclusiveLock */
+	0
+
+};
+
 /* Names of lock modes, for debug printouts */
 static const char *const lock_mode_names[] =
 {
@@ -147,13 +186,25 @@ static const LockMethodData user_lockmethod = {
 #endif
 };
 
+static const LockMethodData applock_lockmethod = {
+	AccessExclusiveLock,		/* highest valid lock mode number */
+	AppLockConflicts,
+	lock_mode_names,
+#ifdef LOCK_DEBUG
+	&Trace_userlocks
+#else
+	&Dummy_trace
+#endif
+};
+
 /*
  * map from lock method id to the lock table data structures
  */
 static const LockMethod LockMethods[] = {
 	NULL,
 	&default_lockmethod,
-	&user_lockmethod
+	&user_lockmethod,
+	&applock_lockmethod
 };
 
 
@@ -333,6 +384,9 @@ static HTAB *LockMethodLockHash;
 static HTAB *LockMethodProcLockHash;
 static HTAB *LockMethodLocalHash;
 
+
+/* TSQL-only handler for releasing application lock. */
+applock_release_func_handler_type applock_release_func_handler = NULL;
 
 /* private state for error cleanup */
 static LOCALLOCK *StrongLockInProgress;
@@ -883,6 +937,8 @@ LockAcquireExtended(const LOCKTAG *locktag,
 	bool		found_conflict;
 	ProcWaitStatus waitResult;
 	bool		log_lock = false;
+	bool		is_temp_relation_lock = find_object_in_enr_hook && locktag->locktag_type == LOCKTAG_RELATION && (*find_object_in_enr_hook) (RelationRelationId, locktag->locktag_field2, NULL);
+	bool		is_temp_object_lock = find_object_in_enr_hook && locktag->locktag_type == LOCKTAG_OBJECT && (*find_object_in_enr_hook) (locktag->locktag_field2, locktag->locktag_field3, NULL);
 
 	if (lockmethodid <= 0 || lockmethodid >= lengthof(LockMethods))
 		elog(ERROR, "unrecognized lock method: %d", lockmethodid);
@@ -899,6 +955,26 @@ LockAcquireExtended(const LOCKTAG *locktag,
 				 errmsg("cannot acquire lock mode %s on database objects while recovery is in progress",
 						lockMethodTable->lockModeNames[lockmode]),
 				 errhint("Only RowExclusiveLock or less can be acquired on database objects during recovery.")));
+
+	if (is_temp_relation_lock || is_temp_object_lock)
+	{
+		/*
+		 * Normally, opening a relation with AccessExclusiveLock will automatically trigger for an XID
+		 * to be grabbed. Since we are overriding it here, make sure to still grab an XID.
+		 */
+		if (lockmode == AccessExclusiveLock)
+			GetCurrentTransactionId();
+		
+		/*
+		 * LOCKACQUIRE_ALREADY_CLEAR indicates that this lock is "cleared for use" - that is, the target of the
+		 * lock is completely up-to-date with all inval messages. Since this is a local-only ENR temp table,
+		 * there cannot be any other backends which have tried to invalidate this relation - so return as if
+		 * the lock has been cleared. This will prevent downstream consumers of this function from unnecessarily
+		 * trying to receive invalidation messages, or (worse) trying to manually clear the locallock, which
+		 * doesn't even exist.
+		 */
+		return LOCKACQUIRE_ALREADY_CLEAR;
+	}
 
 #ifdef LOCK_DEBUG
 	if (LOCK_DEBUG_ENABLED(locktag))
@@ -2150,12 +2226,16 @@ LockRelease(const LOCKTAG *locktag, LOCKMODE lockmode, bool sessionLock)
 	PROCLOCK   *proclock;
 	LWLock	   *partitionLock;
 	bool		wakeupNeeded;
+	bool		is_temp_relation_lock = find_object_in_enr_hook && locktag->locktag_type == LOCKTAG_RELATION && (*find_object_in_enr_hook) (RelationRelationId, locktag->locktag_field2, NULL);
 
 	if (lockmethodid <= 0 || lockmethodid >= lengthof(LockMethods))
 		elog(ERROR, "unrecognized lock method: %d", lockmethodid);
 	lockMethodTable = LockMethods[lockmethodid];
 	if (lockmode <= 0 || lockmode > lockMethodTable->numLockModes)
 		elog(ERROR, "unrecognized lock mode: %d", lockmode);
+	
+	if (is_temp_relation_lock)
+		return true;
 
 #ifdef LOCK_DEBUG
 	if (LOCK_DEBUG_ENABLED(locktag))
@@ -2375,6 +2455,14 @@ LockReleaseAll(LOCKMETHODID lockmethodid, bool allLocks)
 		VirtualXactLockTableCleanup();
 
 	numLockModes = lockMethodTable->numLockModes;
+
+	/*
+	 * If we are in TSQL, call the handler to remove the hash entries for 
+	 * application locks too. applock_release_func_handler is 
+	 * initialized when application lock is acquired the first time.
+	 */
+	if (lockmethodid == USER_LOCKMETHOD && applock_release_func_handler != NULL)
+		applock_release_func_handler(allLocks);
 
 	/*
 	 * First we run through the locallock table and get rid of unwanted

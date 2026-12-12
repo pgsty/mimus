@@ -62,6 +62,7 @@
 #include "catalog/toasting.h"
 #include "commands/comment.h"
 #include "commands/defrem.h"
+#include "commands/extension.h"
 #include "commands/event_trigger.h"
 #include "commands/repack.h"
 #include "commands/sequence.h"
@@ -76,10 +77,15 @@
 #include "foreign/fdwapi.h"
 #include "foreign/foreign.h"
 #include "miscadmin.h"
+#include "libpq/libpq-be.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
 #include "optimizer/optimizer.h"
+#include "nodes/pg_list.h"
+#include "optimizer/clauses.h"
+#include "optimizer/planner.h"
+#include "optimizer/prep.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
 #include "parser/parse_expr.h"
@@ -87,6 +93,7 @@
 #include "parser/parse_type.h"
 #include "parser/parse_utilcmd.h"
 #include "parser/parser.h"
+#include "parser/scansup.h"  /* downcase_identifier */
 #include "partitioning/partbounds.h"
 #include "partitioning/partdesc.h"
 #include "pgstat.h"
@@ -106,6 +113,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/partcache.h"
+#include "utils/queryenvironment.h"
 #include "utils/relcache.h"
 #include "utils/ruleutils.h"
 #include "utils/snapmgr.h"
@@ -135,6 +143,10 @@ typedef struct OnCommitItem
 
 static List *on_commits = NIL;
 
+InvokePreDropColumnHook_type InvokePreDropColumnHook = NULL;
+check_extended_attoptions_hook_type check_extended_attoptions_hook = NULL;
+find_attr_by_name_from_column_def_list_hook_type
+	find_attr_by_name_from_column_def_list_hook = NULL;
 
 /*
  * State information for ALTER TABLE
@@ -817,6 +829,7 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 	ObjectAddress address;
 	LOCKMODE	parentLockmode;
 	Oid			accessMethodId = InvalidOid;
+	ObjectAddress tsql_tabletype_address;
 
 	/*
 	 * Truncate relname to appropriate length (probably a waste of time, as
@@ -954,6 +967,12 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("only shared relations can be placed in pg_global tablespace")));
 
+
+	if (pltsql_get_object_owner_hook && !OidIsValid(ownerId))
+	{
+		ownerId = (*pltsql_get_object_owner_hook)(namespaceId, ownerId);
+	}
+
 	/* Identify user ID that will own the table */
 	if (!OidIsValid(ownerId))
 		ownerId = GetUserId();
@@ -1044,6 +1063,8 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 			rawEnt->raw_default = colDef->raw_default;
 			rawEnt->generated = colDef->generated;
 			rawDefaults = lappend(rawDefaults, rawEnt);
+
+			rawEnt->hasCollClause = colDef->collClause != NULL ? true : false;
 		}
 		else if (colDef->cooked_default != NULL)
 		{
@@ -1087,6 +1108,13 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 		if (RELKIND_HAS_TABLE_AM(relkind) && !OidIsValid(accessMethodId))
 			accessMethodId = get_table_am_oid(default_table_access_method, false);
 	}
+
+	/*
+	 * If we are here for creating TSQL table type, we will need to record the
+	 * pg_type entry's address, so that we can adjust the dependency later on.
+	 */
+	if (stmt->tsql_tabletype && typaddress == NULL)
+		typaddress = &tsql_tabletype_address;
 
 	/*
 	 * Create the relation.  Inherited defaults and CHECK constraints are
@@ -1401,6 +1429,27 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 	ObjectAddressSet(address, RelationRelationId, relationId);
 
 	/*
+	 * If we are here for creating TSQL table type, we will treat the created
+	 * relation as the template table for the table type, and the implicitly
+	 * created composite type as the desired table type.
+	 * So, remove the composite type's dependency on the relation, and record
+	 * the relation's dependency on the composite type.
+	 * Also, remove the relation's dependency on the owner, and record the
+	 * composite type's dependency on the owner.
+	 */
+	if (stmt->tsql_tabletype)
+	{
+		deleteDependencyRecordsForClass(typaddress->classId, typaddress->objectId,
+										RelationRelationId, DEPENDENCY_INTERNAL);
+		recordDependencyOn(&address, typaddress, DEPENDENCY_INTERNAL);
+
+		deleteSharedDependencyRecordsFor(address.classId, address.objectId,
+										 address.objectSubId);
+		recordDependencyOnOwner(typaddress->classId, typaddress->objectId,
+								ownerId);
+	}
+
+	/*
 	 * Clean up.  We keep lock on new relation (although it shouldn't be
 	 * visible to anyone else anyway, until commit).
 	 */
@@ -1454,6 +1503,9 @@ BuildDescForRelation(const List *columns)
 
 		attname = entry->colname;
 		typenameTypeIdAndMod(NULL, entry->typeName, &atttypid, &atttypmod);
+
+		if (sql_dialect == SQL_DIALECT_TSQL && check_or_set_default_typmod_hook)
+			(*check_or_set_default_typmod_hook)(entry->typeName, &atttypmod, false);
 
 		aclresult = object_aclcheck(TypeRelationId, atttypid, GetUserId(), ACL_USAGE);
 		if (aclresult != ACLCHECK_OK)
@@ -1729,6 +1781,17 @@ RemoveRelations(DropStmt *drop)
 		obj.objectSubId = 0;
 
 		add_exact_object_address(&obj, objects);
+
+		/* 
+		* If the relation is a table, we must look for triggers and drop them 
+		* when in the tsql dialect because the user does not create a function for
+		* the trigger - we create it internally, and so the table cannot be dropped
+		* if there is a tsql trigger on it because of the dependency of the function.
+		*/
+		if (object_access_hook && (drop->removeType == OBJECT_TABLE || drop->removeType == OBJECT_VIEW))
+		{
+			InvokeObjectDropHook(RelationRelationId,relOid,0);
+		}
 	}
 
 	performMultipleDeletions(objects, drop->behavior, flags);
@@ -1814,7 +1877,8 @@ RangeVarCallbackForDropRelation(const RangeVar *rel, Oid relOid, Oid oldRelOid,
 
 	/* Allow DROP to either table owner or schema owner */
 	if (!object_ownercheck(RelationRelationId, relOid, GetUserId()) &&
-		!object_ownercheck(NamespaceRelationId, classform->relnamespace, GetUserId()))
+		!object_ownercheck(NamespaceRelationId, classform->relnamespace, GetUserId()) &&
+		!IS_BBF_DB_DDLADMIN(classform->relnamespace))
 		aclcheck_error(ACLCHECK_NOT_OWNER,
 					   get_relkind_objtype(classform->relkind),
 					   rel->relname);
@@ -2779,7 +2843,8 @@ MergeAttributes(List *columns, const List *supers, char relpersistence,
 		 * We should have an UNDER permission flag for this, but for now,
 		 * demand that creator of a child table own the parent.
 		 */
-		if (!object_ownercheck(RelationRelationId, RelationGetRelid(relation), GetUserId()))
+		if (!object_ownercheck(RelationRelationId, RelationGetRelid(relation), GetUserId()) &&
+			!IS_BBF_DB_DDLADMIN(RelationGetNamespace(relation)))
 			aclcheck_error(ACLCHECK_NOT_OWNER, get_relkind_objtype(relation->rd_rel->relkind),
 						   RelationGetRelationName(relation));
 
@@ -3658,6 +3723,15 @@ findAttrByName(const char *attributeName, const List *columns)
 	ListCell   *lc;
 	int			i = 1;
 
+	/*
+	 * In T-SQL, we need to compare downcased attribute names
+	 * in addition to the original names
+	 */
+	if (sql_dialect == SQL_DIALECT_TSQL
+		&& pltsql_case_insensitive_identifiers
+		&& find_attr_by_name_from_column_def_list_hook)
+		return (*find_attr_by_name_from_column_def_list_hook)(attributeName, columns);
+	
 	foreach(lc, columns)
 	{
 		if (strcmp(attributeName, lfirst_node(ColumnDef, lc)->colname) == 0)
@@ -3665,6 +3739,7 @@ findAttrByName(const char *attributeName, const List *columns)
 
 		i++;
 	}
+	
 	return 0;
 }
 
@@ -3802,13 +3877,16 @@ SetRelationTableSpace(Relation rel,
 	ItemPointerData otid;
 	Form_pg_class rd_rel;
 	Oid			reloid = RelationGetRelid(rel);
+	bool		is_enr = (sql_dialect == SQL_DIALECT_TSQL && get_ENR_withoid(currentQueryEnv, reloid, ENR_TSQL_TEMP, false));
 
 	Assert(CheckRelationTableSpaceMove(rel, newTableSpaceId));
 
 	/* Get a modifiable copy of the relation's pg_class row. */
 	pg_class = table_open(RelationRelationId, RowExclusiveLock);
-
-	tuple = SearchSysCacheLockedCopy1(RELOID, ObjectIdGetDatum(reloid));
+	if (is_enr)
+		tuple = SearchSysCacheCopy1(RELOID, ObjectIdGetDatum(reloid));
+	else
+		tuple = SearchSysCacheLockedCopy1(RELOID, ObjectIdGetDatum(reloid));
 	if (!HeapTupleIsValid(tuple))
 		elog(ERROR, "cache lookup failed for relation %u", reloid);
 	otid = tuple->t_self;
@@ -3820,7 +3898,12 @@ SetRelationTableSpace(Relation rel,
 	if (RelFileNumberIsValid(newRelFilenumber))
 		rd_rel->relfilenode = newRelFilenumber;
 	CatalogTupleUpdate(pg_class, &otid, tuple);
-	UnlockTuple(pg_class, &otid, InplaceUpdateTupleLock);
+	/* 
+	 * ENR relations being backend-local are not locked 
+	 * and hence don't need to be unlocked 
+	 */
+	if (!is_enr)
+		UnlockTuple(pg_class, &otid, InplaceUpdateTupleLock);
 
 	/*
 	 * Record dependency on tablespace.  This is only required for relations
@@ -3871,7 +3954,8 @@ renameatt_check(Oid myrelid, Form_pg_class classform, bool recursing)
 	/*
 	 * permissions checking.  only the owner of a class can change its schema.
 	 */
-	if (!object_ownercheck(RelationRelationId, myrelid, GetUserId()))
+	if (!object_ownercheck(RelationRelationId, myrelid, GetUserId()) &&
+		!IS_BBF_DB_DDLADMIN(get_rel_namespace(myrelid)))
 		aclcheck_error(ACLCHECK_NOT_OWNER, get_relkind_objtype(get_rel_relkind(myrelid)),
 					   NameStr(classform->relname));
 	if (!allowSystemTableMods && IsSystemClass(myrelid, classform))
@@ -4321,6 +4405,7 @@ RenameRelationInternal(Oid myrelid, const char *newrelname, bool is_internal, bo
 	HeapTuple	reltup;
 	Form_pg_class relform;
 	Oid			namespaceId;
+	bool		is_enr = (sql_dialect == SQL_DIALECT_TSQL && get_ENR_withoid(currentQueryEnv, myrelid, ENR_TSQL_TEMP, false));
 
 	/*
 	 * Grab a lock on the target relation, which we will NOT release until end
@@ -4340,7 +4425,10 @@ RenameRelationInternal(Oid myrelid, const char *newrelname, bool is_internal, bo
 	 */
 	relrelation = table_open(RelationRelationId, RowExclusiveLock);
 
-	reltup = SearchSysCacheLockedCopy1(RELOID, ObjectIdGetDatum(myrelid));
+	if (is_enr)
+		reltup = SearchSysCacheCopy1(RELOID, ObjectIdGetDatum(myrelid));
+	else
+		reltup = SearchSysCacheLockedCopy1(RELOID, ObjectIdGetDatum(myrelid));
 	if (!HeapTupleIsValid(reltup))	/* shouldn't happen */
 		elog(ERROR, "cache lookup failed for relation %u", myrelid);
 	otid = reltup->t_self;
@@ -4369,7 +4457,12 @@ RenameRelationInternal(Oid myrelid, const char *newrelname, bool is_internal, bo
 	namestrcpy(&(relform->relname), newrelname);
 
 	CatalogTupleUpdate(relrelation, &otid, reltup);
-	UnlockTuple(relrelation, &otid, InplaceUpdateTupleLock);
+	/* 
+	 * ENR relations being backend-local are not locked 
+	 * and hence don't need to be unlocked 
+	 */
+	if (!is_enr)
+		UnlockTuple(relrelation, &otid, InplaceUpdateTupleLock);
 
 	InvokeObjectPostAlterHookArg(RelationRelationId, myrelid, 0,
 								 InvalidOid, is_internal);
@@ -4458,27 +4551,48 @@ ResetRelRewrite(Oid myrelid)
  *
  * The statement name (eg, "ALTER TABLE") is passed for use in error messages.
  */
-void
-CheckTableNotInUse(Relation rel, const char *stmt)
+static bool
+table_is_in_use(Relation rel, const char *stmt)
 {
 	int			expected_refcnt;
 
 	expected_refcnt = rel->rd_isnailed ? 2 : 1;
 	if (rel->rd_refcnt != expected_refcnt)
+	{
+		if (!stmt)
+			return true;
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_IN_USE),
 		/* translator: first %s is a SQL command, eg ALTER TABLE */
 				 errmsg("cannot %s \"%s\" because it is being used by active queries in this session",
 						stmt, RelationGetRelationName(rel))));
+	}
 
 	if (rel->rd_rel->relkind != RELKIND_INDEX &&
 		rel->rd_rel->relkind != RELKIND_PARTITIONED_INDEX &&
 		AfterTriggerPendingOnRel(RelationGetRelid(rel)))
+	{
+		if (!stmt)
+			return true;
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_IN_USE),
 		/* translator: first %s is a SQL command, eg ALTER TABLE */
 				 errmsg("cannot %s \"%s\" because it has pending trigger events",
 						stmt, RelationGetRelationName(rel))));
+	}
+	return false;
+}
+
+bool
+TableIsInUse(Relation rel)
+{
+	return table_is_in_use(rel, NULL);
+}
+
+void
+CheckTableNotInUse(Relation rel, const char *stmt)
+{
+	(void) table_is_in_use(rel, stmt);
 }
 
 /*
@@ -4938,6 +5052,46 @@ ATController(AlterTableStmt *parsetree,
 	ATRewriteTables(parsetree, &wqueue, lockmode, context);
 }
 
+/* A user-defined placeholder must never enable restore-only DDL. */
+bool
+IsBabelfishDumpRestore(void)
+{
+	const char *name = "babelfishpg_tsql.dump_restore";
+	const char *value;
+
+	if (GetConfigOptionFlags(name, true) & GUC_CUSTOM_PLACEHOLDER)
+		return false;
+	value = GetConfigOption(name, true, false);
+	return value && strcmp(value, "on") == 0 &&
+		OidIsValid(get_extension_oid("babelfishpg_tds", true));
+}
+
+/*
+ * allow_attoptions_for_babelfish
+ *
+ * Check if Babelfish-specific attoptions/reloptions should be allowed.
+ * Returns true only when:
+ *   1. The babelfishpg_tds extension is installed (confirming this is a
+ *      Babelfish database), AND
+ *   2. Either the connection is a TDS connection in T-SQL dialect, OR
+ *      we are in a babelfish dump/restore operation.
+ *
+ * The extension check prevents non-Babelfish users from accidentally
+ * enabling this path by setting babelfishpg_tsql.dump_restore.
+ */
+static bool
+allow_attoptions_for_babelfish(void)
+{
+	/* Quick check: babelfishpg_tds must be installed */
+	if (get_extension_oid("babelfishpg_tds", true) == InvalidOid)
+		return false;
+
+	if (sql_dialect == SQL_DIALECT_TSQL &&
+		MyProcPort && MyProcPort->is_tds_conn)
+		return true;
+	return IsBabelfishDumpRestore();
+}
+
 /*
  * ATPrepCmd
  *
@@ -5094,9 +5248,14 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 			break;
 		case AT_SetOptions:		/* ALTER COLUMN SET ( options ) */
 		case AT_ResetOptions:	/* ALTER COLUMN RESET ( options ) */
-			ATSimplePermissions(cmd->subtype, rel,
-								ATT_TABLE | ATT_PARTITIONED_TABLE |
-								ATT_MATVIEW | ATT_FOREIGN_TABLE);
+			if (allow_attoptions_for_babelfish())
+				ATSimplePermissions(cmd->subtype, rel,
+									ATT_TABLE | ATT_PARTITIONED_TABLE |
+									ATT_VIEW | ATT_MATVIEW | ATT_FOREIGN_TABLE);
+			else
+				ATSimplePermissions(cmd->subtype, rel,
+									ATT_TABLE | ATT_PARTITIONED_TABLE |
+									ATT_MATVIEW | ATT_FOREIGN_TABLE);
 			/* This command never recurses */
 			pass = AT_PASS_MISC;
 			break;
@@ -5227,9 +5386,11 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 		case AT_SetRelOptions:	/* SET (...) */
 		case AT_ResetRelOptions:	/* RESET (...) */
 		case AT_ReplaceRelOptions:	/* reset them all, then set just these */
-			ATSimplePermissions(cmd->subtype, rel,
-								ATT_TABLE | ATT_PARTITIONED_TABLE | ATT_VIEW |
-								ATT_MATVIEW | ATT_INDEX);
+			/* Allow reloptions on partitioned index in babelfish */
+			if (allow_attoptions_for_babelfish())
+				ATSimplePermissions(cmd->subtype, rel, ATT_TABLE | ATT_PARTITIONED_TABLE | ATT_VIEW | ATT_MATVIEW | ATT_INDEX | ATT_PARTITIONED_INDEX);
+			else
+				ATSimplePermissions(cmd->subtype, rel, ATT_TABLE | ATT_PARTITIONED_TABLE | ATT_VIEW | ATT_MATVIEW | ATT_INDEX);
 			/* This command never recurses */
 			/* No command-specific prep needed */
 			pass = AT_PASS_MISC;
@@ -6200,7 +6361,7 @@ ATRewriteTable(AlteredTableInfo *tab, Oid OIDNewHeap)
 	BulkInsertState bistate;
 	uint32		ti_options;
 	ExprState  *partqualstate = NULL;
-
+	
 	/*
 	 * Open the relation(s).  We have surely already locked the existing
 	 * table.
@@ -6211,8 +6372,11 @@ ATRewriteTable(AlteredTableInfo *tab, Oid OIDNewHeap)
 
 	if (OidIsValid(OIDNewHeap))
 	{
-		Assert(CheckRelationOidLockedByMe(OIDNewHeap, AccessExclusiveLock,
-										  false));
+		/*
+		 * With ENRs, we don't hold locks on relation tuples.
+		 */
+		Assert((sql_dialect == SQL_DIALECT_TSQL && GetENRTempTableWithOid(OIDNewHeap, false)) 
+				|| CheckRelationOidLockedByMe(OIDNewHeap, AccessExclusiveLock,false));
 		newrel = table_open(OIDNewHeap, NoLock);
 	}
 	else
@@ -6855,7 +7019,8 @@ ATSimplePermissions(AlterTableType cmdtype, Relation rel, int allowed_targets)
 	}
 
 	/* Permissions checks */
-	if (!object_ownercheck(RelationRelationId, RelationGetRelid(rel), GetUserId()))
+	if (!object_ownercheck(RelationRelationId, RelationGetRelid(rel), GetUserId()) &&
+		!IS_BBF_DB_DDLADMIN(RelationGetNamespace(rel)))
 		aclcheck_error(ACLCHECK_NOT_OWNER, get_relkind_objtype(rel->rd_rel->relkind),
 					   RelationGetRelationName(rel));
 
@@ -8046,6 +8211,8 @@ ATExecAddColumn(List **wqueue, AlteredTableInfo *tab, Relation rel,
 		rawEnt->raw_default = copyObject(colDef->raw_default);
 		rawEnt->generated = colDef->generated;
 
+		rawEnt->hasCollClause = colDef->collClause != NULL ? true : false;
+
 		/*
 		 * This function is intended for CREATE TABLE, so it processes a
 		 * _list_ of defaults, but we just do one.
@@ -8811,6 +8978,9 @@ ATExecColumnDefault(Relation rel, const char *colName,
 		rawEnt->attnum = attnum;
 		rawEnt->raw_default = newDefault;
 		rawEnt->generated = '\0';
+
+		/* Cannot have a COLLATE clause with ALTER TABLE ALTER COLUMN SET/DROP DEFAULT */
+		rawEnt->hasCollClause = false;
 
 		/*
 		 * This function is intended for CREATE TABLE, so it processes a
@@ -9744,8 +9914,9 @@ ATExecSetOptions(Relation rel, const char *colName, Node *options,
 	newOptions = transformRelOptions(isnull ? (Datum) 0 : datum,
 									 castNode(List, options), NULL, NULL,
 									 false, isReset);
-	/* Validate new options */
-	(void) attribute_reloptions(newOptions, true);
+	/* Validate new options except for those allowed by extension */
+	if (!check_extended_attoptions_hook || !check_extended_attoptions_hook(options))
+		(void) attribute_reloptions(newOptions, true);
 
 	/* Build new tuple. */
 	memset(repl_null, false, sizeof(repl_null));
@@ -10021,6 +10192,9 @@ ATExecDropColumn(List **wqueue, Relation rel, const char *colName,
 
 	ReleaseSysCache(tuple);
 
+	if (InvokePreDropColumnHook)
+		(*InvokePreDropColumnHook) (rel, attnum);
+
 	/*
 	 * Propagate to children as appropriate.  Unlike most other ALTER
 	 * routines, we have to do this one level of recursion at a time; we can't
@@ -10158,6 +10332,7 @@ ATPrepAddPrimaryKey(AlteredTableInfo *tab, Relation rel, AlterTableCmd *cmd,
 	Constraint *pkconstr;
 	List	   *children = NIL;
 	bool		got_children = false;
+	ListCell	*lc;
 
 	pkconstr = castNode(Constraint, cmd->def);
 
@@ -10166,11 +10341,33 @@ ATPrepAddPrimaryKey(AlteredTableInfo *tab, Relation rel, AlterTableCmd *cmd,
 		return;
 
 	/* Verify that columns are not-null, or request that they be made so */
-	foreach_node(String, column, pkconstr->keys)
+	foreach(lc, pkconstr->keys)
 	{
 		AlterTableCmd *newcmd;
 		Constraint *nnconstr;
 		HeapTuple	tuple;
+		String		*column;
+
+		if (sql_dialect == SQL_DIALECT_TSQL)
+		{
+			/*
+			 * In Babelfish, pkconstr->keys might contain IndexElem in order to
+			 * support ADD PRIMARY KEY (col ASC|DESC)
+			 */
+			if (nodeTag(lfirst(lc)) == T_IndexElem)
+			{
+				IndexElem * i = (IndexElem *) lfirst(lc);
+				column = makeString(i->name);
+			}
+			else
+			{
+				column = lfirst_node(String, lc);
+			}
+		}
+		else
+		{
+			column = lfirst_node(String, lc);
+		}
 
 		/*
 		 * First check if a suitable constraint exists.  If it does, we don't
@@ -10375,6 +10572,7 @@ ATExecAddIndexConstraint(AlteredTableInfo *tab, Relation rel,
 	char		constraintType;
 	ObjectAddress address;
 	uint16		flags;
+	bool		bbf_dump_restore = IsBabelfishDumpRestore();
 
 	Assert(IsA(stmt, IndexStmt));
 	Assert(OidIsValid(index_oid));
@@ -10384,7 +10582,8 @@ ATExecAddIndexConstraint(AlteredTableInfo *tab, Relation rel,
 	 * Doing this on partitioned tables is not a simple feature to implement,
 	 * so let's punt for now.
 	 */
-	if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+	if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE &&
+		!bbf_dump_restore) /* For Babelfish databases, allow the restore of index for partitioned table. */
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables")));
@@ -14737,7 +14936,7 @@ checkFkeyPermissions(Relation rel, int16 *attnums, int natts)
 	/* Okay if we have relation-level REFERENCES permission */
 	aclresult = pg_class_aclcheck(RelationGetRelid(rel), roleid,
 								  ACL_REFERENCES);
-	if (aclresult == ACLCHECK_OK)
+	if (aclresult == ACLCHECK_OK || IS_BBF_DB_DDLADMIN(RelationGetNamespace(rel)))
 		return;
 	/* Else we must have REFERENCES on each column */
 	for (i = 0; i < natts; i++)
@@ -15525,6 +15724,9 @@ ATPrepAlterColumnType(List **wqueue,
 	/* And the collation */
 	targetcollid = GetColumnDefCollation(pstate, def, targettype);
 
+	if (sql_dialect == SQL_DIALECT_TSQL && check_or_set_default_typmod_hook)
+		(*check_or_set_default_typmod_hook)(typeName, &targettypmod, false);
+
 	/* make sure datatype is legal for a column */
 	CheckAttributeType(colName, targettype, targetcollid,
 					   list_make1_oid(rel->rd_rel->reltype),
@@ -15856,6 +16058,9 @@ ATExecAlterColumnType(AlteredTableInfo *tab, Relation rel,
 	/* And the collation */
 	targetcollid = GetColumnDefCollation(NULL, def, targettype);
 
+	if (sql_dialect == SQL_DIALECT_TSQL && check_or_set_default_typmod_hook)
+		(*check_or_set_default_typmod_hook)(typeName, &targettypmod, false);
+
 	/*
 	 * If there is a default expression for the column, get it and ensure we
 	 * can coerce it to the new datatype.  (We must do this before changing
@@ -15949,7 +16154,14 @@ ATExecAlterColumnType(AlteredTableInfo *tab, Relation rel,
 			elog(ERROR, "found unexpected dependency for column: %s",
 				 getObjectDescription(&foundObject, false));
 
-		CatalogTupleDelete(depRel, &depTup->t_self);
+		if (scan->enr)
+		{
+			ENRDropTuple(depRel, depTup);
+		}
+		else 
+		{
+			CatalogTupleDelete(depRel, &depTup->t_self);
+		}
 	}
 
 	systable_endscan(scan);
@@ -17960,6 +18172,7 @@ ATExecSetRelOptions(Relation rel, List *defList, AlterTableType operation,
 	bool		repl_null[Natts_pg_class];
 	bool		repl_repl[Natts_pg_class];
 	const char *const validnsps[] = HEAP_RELOPT_NAMESPACES;
+	bool		is_enr = false;
 
 	if (defList == NIL && operation != AT_ReplaceRelOptions)
 		return;					/* nothing to do */
@@ -17968,7 +18181,11 @@ ATExecSetRelOptions(Relation rel, List *defList, AlterTableType operation,
 
 	/* Fetch heap tuple */
 	relid = RelationGetRelid(rel);
-	tuple = SearchSysCacheLocked1(RELOID, ObjectIdGetDatum(relid));
+	is_enr = (sql_dialect == SQL_DIALECT_TSQL && get_ENR_withoid(currentQueryEnv, relid, ENR_TSQL_TEMP, true));
+	if (is_enr)
+		tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	else
+		tuple = SearchSysCacheLocked1(RELOID, ObjectIdGetDatum(relid));
 	if (!HeapTupleIsValid(tuple))
 		elog(ERROR, "cache lookup failed for relation %u", relid);
 
@@ -18075,7 +18292,8 @@ ATExecSetRelOptions(Relation rel, List *defList, AlterTableType operation,
 								 repl_val, repl_null, repl_repl);
 
 	CatalogTupleUpdate(pgclass, &newtuple->t_self, newtuple);
-	UnlockTuple(pgclass, &tuple->t_self, InplaceUpdateTupleLock);
+	if (!is_enr)
+		UnlockTuple(pgclass, &tuple->t_self, InplaceUpdateTupleLock);
 
 	InvokeObjectPostAlterHook(RelationRelationId, RelationGetRelid(rel), 0);
 
@@ -20384,9 +20602,13 @@ AlterRelationNamespaceInternal(Relation classRel, Oid relOid,
 	Form_pg_class classForm;
 	ObjectAddress thisobj;
 	bool		already_done = false;
+	bool		is_enr = (sql_dialect == SQL_DIALECT_TSQL && get_ENR_withoid(currentQueryEnv, relOid, ENR_TSQL_TEMP, false));
 
-	/* no rel lock for relkind=c so use LOCKTAG_TUPLE */
-	classTup = SearchSysCacheLockedCopy1(RELOID, ObjectIdGetDatum(relOid));
+	if (is_enr)
+		classTup = SearchSysCacheCopy1(RELOID, ObjectIdGetDatum(relOid));
+	else /* no rel lock for relkind=c so use LOCKTAG_TUPLE */
+		classTup = SearchSysCacheLockedCopy1(RELOID, ObjectIdGetDatum(relOid));
+
 	if (!HeapTupleIsValid(classTup))
 		elog(ERROR, "cache lookup failed for relation %u", relOid);
 	classForm = (Form_pg_class) GETSTRUCT(classTup);
@@ -20420,10 +20642,13 @@ AlterRelationNamespaceInternal(Relation classRel, Oid relOid,
 		classForm->relnamespace = newNspOid;
 
 		CatalogTupleUpdate(classRel, &otid, classTup);
-		UnlockTuple(classRel, &otid, InplaceUpdateTupleLock);
+		/* 
+		 * ENR relations being backend-local are not locked 
+		 * and hence don't need to be unlocked 
+		 */
+		if (!is_enr)
+			UnlockTuple(classRel, &otid, InplaceUpdateTupleLock);
 
-
-		/* Update dependency on schema if caller said so */
 		if (hasDependEntry &&
 			changeDependencyFor(RelationRelationId,
 								relOid,
@@ -20434,7 +20659,14 @@ AlterRelationNamespaceInternal(Relation classRel, Oid relOid,
 				 NameStr(classForm->relname));
 	}
 	else
-		UnlockTuple(classRel, &classTup->t_self, InplaceUpdateTupleLock);
+	{
+		/* 
+		 * ENR relations being backend-local are not locked 
+		 * and hence don't need to be unlocked 
+		 */
+		if (!is_enr)
+			UnlockTuple(classRel, &classTup->t_self, InplaceUpdateTupleLock);
+	}	
 	if (!already_done)
 	{
 		add_exact_object_address(&thisobj, objsMoved);
@@ -20888,7 +21120,8 @@ RangeVarCallbackOwnsRelation(const RangeVar *relation,
 	if (!HeapTupleIsValid(tuple))	/* should not happen */
 		elog(ERROR, "cache lookup failed for relation %u", relId);
 
-	if (!object_ownercheck(RelationRelationId, relId, GetUserId()))
+	if (!object_ownercheck(RelationRelationId, relId, GetUserId()) &&
+		!IS_BBF_DB_DDLADMIN(get_rel_namespace(relId)))
 		aclcheck_error(ACLCHECK_NOT_OWNER, get_relkind_objtype(get_rel_relkind(relId)),
 					   relation->relname);
 
@@ -20924,7 +21157,8 @@ RangeVarCallbackForAlterRelation(const RangeVar *rv, Oid relid, Oid oldrelid,
 	relkind = classform->relkind;
 
 	/* Must own relation. */
-	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
+	if (!object_ownercheck(RelationRelationId, relid, GetUserId()) &&
+		!IS_BBF_DB_DDLADMIN(classform->relnamespace))
 		aclcheck_error(ACLCHECK_NOT_OWNER, get_relkind_objtype(get_rel_relkind(relid)), rv->relname);
 
 	/* No system table modifications unless explicitly allowed. */

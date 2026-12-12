@@ -24,6 +24,10 @@
 #include "utils/pgstat_internal.h"
 #include "utils/rel.h"
 #include "utils/timestamp.h"
+#include "utils/guc.h"
+
+#include "parser/parser.h"
+#include "utils/queryenvironment.h"
 
 
 /* Record that's written to 2PC state file when pgstat state is persisted */
@@ -168,6 +172,9 @@ pgstat_unlink_relation(Relation rel)
 void
 pgstat_create_relation(Relation rel)
 {
+	/* Skip pg_stat */
+	if (IsTsqlTempTable(rel->rd_rel->relpersistence) && UseTempOidBuffer())
+		return;
 	pgstat_create_transactional(PGSTAT_KIND_RELATION,
 								rel->rd_rel->relisshared ? InvalidOid : MyDatabaseId,
 								RelationGetRelid(rel));
@@ -182,6 +189,8 @@ pgstat_drop_relation(Relation rel)
 	int			nest_level = GetCurrentTransactionNestLevel();
 	PgStat_TableStatus *pgstat_info;
 
+	if (IsTsqlTempTable(rel->rd_rel->relpersistence) && UseTempOidBuffer())
+		return;
 	pgstat_drop_transactional(PGSTAT_KIND_RELATION,
 							  rel->rd_rel->relisshared ? InvalidOid : MyDatabaseId,
 							  RelationGetRelid(rel));

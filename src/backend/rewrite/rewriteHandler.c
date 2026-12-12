@@ -32,6 +32,7 @@
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/analyze.h"
+#include "parser/parser.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_relation.h"
 #include "parser/parsetree.h"
@@ -45,6 +46,10 @@
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 
+bbfViewHasInsteadofTrigger_hook_type bbfViewHasInsteadofTrigger_hook = NULL; /** BBF Hook to check Instead Of trigger on View */
+pre_QueryRewrite_hook_type pre_QueryRewrite_hook = NULL;
+walk_view_rule_hook_type walk_view_rule_hook = NULL;
+handle_target_view_hook_type handle_target_view_hook = NULL;
 
 /* We use a list of these to detect recursion in RewriteQuery */
 typedef struct rewrite_event
@@ -1517,7 +1522,8 @@ rewriteValuesRTE(Query *parsetree, RangeTblEntry *rte, int rti,
 	 */
 	isAutoUpdatableView = false;
 	if (target_relation->rd_rel->relkind == RELKIND_VIEW &&
-		!view_has_instead_trigger(target_relation, CMD_INSERT, NIL))
+		(!view_has_instead_trigger(target_relation, CMD_INSERT, NIL) &&
+			!(sql_dialect == SQL_DIALECT_TSQL && bbfViewHasInsteadofTrigger_hook && (bbfViewHasInsteadofTrigger_hook)(target_relation, CMD_INSERT))))
 	{
 		List	   *locks;
 		bool		hasUpdate;
@@ -1867,6 +1873,9 @@ ApplyRetrieveRule(Query *parsetree,
 	rule_action = copyObject(linitial(rule->actions));
 
 	AcquireRewriteLocks(rule_action, true, (rc != NULL));
+
+	if (walk_view_rule_hook)
+		walk_view_rule_hook(rule_action, relation->rd_rel->relowner);
 
 	/*
 	 * If FOR [KEY] UPDATE/SHARE of view, mark all the contained tables as
@@ -3481,7 +3490,9 @@ rewriteTargetView(Query *parsetree, Relation view)
 		foreach_node(MergeAction, action, parsetree->mergeActionList)
 		{
 			if (action->commandType != CMD_NOTHING &&
-				view_has_instead_trigger(view, action->commandType, NIL))
+				(view_has_instead_trigger(view, action->commandType, NIL) ||
+				(sql_dialect == SQL_DIALECT_TSQL && bbfViewHasInsteadofTrigger_hook &&
+				(bbfViewHasInsteadofTrigger_hook)(view, action->commandType))))
 				ereport(ERROR,
 						errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("cannot merge into view \"%s\"",
@@ -3642,6 +3653,8 @@ rewriteTargetView(Query *parsetree, Relation view)
 	new_rte->securityQuals = view_rte->securityQuals;
 	view_rte->securityQuals = NIL;
 
+	if (handle_target_view_hook)
+		handle_target_view_hook(new_perminfo, view_rte, view->rd_rel->relowner, base_rel->rd_rel->relowner);
 	/*
 	 * Now update all Vars in the outer query that reference the view to
 	 * reference the appropriate column of the base relation instead.
@@ -4336,8 +4349,9 @@ RewriteQuery(Query *parsetree, List *rewrite_events, int orig_rt_length,
 		 */
 		if (!instead &&
 			rt_entry_relation->rd_rel->relkind == RELKIND_VIEW &&
-			!view_has_instead_trigger(rt_entry_relation, event,
-									  parsetree->mergeActionList))
+			(!view_has_instead_trigger(rt_entry_relation, event,
+									  parsetree->mergeActionList)
+			&& !(sql_dialect == SQL_DIALECT_TSQL && bbfViewHasInsteadofTrigger_hook && (bbfViewHasInsteadofTrigger_hook)(rt_entry_relation, event))))
 		{
 			/*
 			 * If there were any qualified INSTEAD rules, don't allow the view
@@ -4697,6 +4711,8 @@ QueryRewrite(Query *parsetree)
 	Assert(parsetree->querySource == QSRC_ORIGINAL);
 	Assert(parsetree->canSetTag);
 
+	if (pre_QueryRewrite_hook)
+		(*pre_QueryRewrite_hook) (parsetree);
 	/*
 	 * Step 1
 	 *

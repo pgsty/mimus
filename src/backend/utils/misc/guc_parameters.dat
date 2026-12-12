@@ -310,6 +310,19 @@
   max => 'MAX_BACKENDS',
 },
 
+/*
+ * When changing this guc value directly without set_config_option,The function 
+ * assign_sql_dialect() should also be invoked with the assignment. 
+ */
+{ name => 'babelfishpg_tsql.sql_dialect', type => 'enum', context => 'PGC_USERSET', group => 'COMPAT_OPTIONS_PREVIOUS',
+  short_desc => 'Sets the dialect for SQL commands.',
+  flags => 'GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE | GUC_DISALLOW_IN_AUTO_FILE',
+  variable => 'sql_dialect',
+  boot_val => 'SQL_DIALECT_PG',
+  options => 'sql_dialect_options',
+  assign_hook => 'assign_sql_dialect',
+},
+
 { name => 'backend_flush_after', type => 'int', context => 'PGC_USERSET', group => 'RESOURCES_IO',
   short_desc => 'Number of pages after which previously performed writes are flushed to disk.',
   long_desc => '0 disables forced writeback.',
@@ -808,6 +821,7 @@
   variable => 'DefaultXactIsoLevel',
   boot_val => 'XACT_READ_COMMITTED',
   options => 'isolation_level_options',
+  assign_hook => 'assign_default_transaction_isolation',
 },
 
 { name => 'default_transaction_read_only', type => 'bool', context => 'PGC_USERSET', group => 'CLIENT_CONN_STATEMENT',
@@ -891,6 +905,13 @@
   flags => 'GUC_EXPLAIN',
   variable => 'enable_distinct_reordering',
   boot_val => 'true',
+},
+
+{ name => 'enable_domain_typmod', type => 'bool', context => 'PGC_SUSET', group => 'COMPAT_OPTIONS_PREVIOUS',
+  short_desc => 'Allow type modifer to be used on a domain.',
+  flags => 'GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE | GUC_DISALLOW_IN_AUTO_FILE',
+  variable => 'enable_domain_typmod',
+  boot_val => 'false',
 },
 
 { name => 'enable_eager_aggregate', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
@@ -1625,6 +1646,7 @@
   boot_val => '0',
   min => '0',
   max => 'INT_MAX',
+  assign_hook => 'assign_lock_timeout',
 },
 
 { name => 'log_autoanalyze_min_duration', type => 'int', context => 'PGC_SIGHUP', group => 'LOGGING_WHAT',

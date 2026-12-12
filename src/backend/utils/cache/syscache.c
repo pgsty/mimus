@@ -21,6 +21,8 @@
 #include "postgres.h"
 
 #include "access/htup_details.h"
+#include "catalog/pg_type.h"
+#include "utils/memutils.h"
 #include "catalog/pg_db_role_setting_d.h"
 #include "catalog/pg_depend_d.h"
 #include "catalog/pg_description_d.h"
@@ -64,24 +66,12 @@
 *---------------------------------------------------------------------------
 */
 
-/*
- *		struct cachedesc: information defining a single syscache
- */
-struct cachedesc
-{
-	Oid			reloid;			/* OID of the relation being cached */
-	Oid			indoid;			/* OID of index relation for this cache */
-	int			nkeys;			/* # of keys needed for cache lookup */
-	int			key[4];			/* attribute numbers of key attrs */
-	int			nbuckets;		/* number of hash buckets for this cache */
-};
-
 /* Macro to provide nkeys and key array with convenient syntax. */
 #define KEY(...) VA_ARGS_NARGS(__VA_ARGS__), { __VA_ARGS__ }
 
 #include "catalog/syscache_info.h"
 
-StaticAssertDecl(lengthof(cacheinfo) == SysCacheSize,
+StaticAssertDecl(lengthof(cacheinfo) == SysCacheNoExtensionSize,
 				 "SysCacheSize does not match syscache.c's array");
 
 static CatCache *SysCache[SysCacheSize];
@@ -116,7 +106,7 @@ InitCatalogCache(void)
 
 	SysCacheRelationOidSize = SysCacheSupportingRelOidSize = 0;
 
-	for (cacheId = 0; cacheId < SysCacheSize; cacheId++)
+	for (cacheId = 0; cacheId < SysCacheNoExtensionSize; cacheId++)
 	{
 		/*
 		 * Assert that every enumeration value defined in syscache.h has been
@@ -166,6 +156,42 @@ InitCatalogCache(void)
 }
 
 /*
+ * InitExtensionCatalogCache - initialize the catcache for extensions
+ *
+ * This function should be called ONLY ONCE by the extension module before 
+ * they start to access their extension catcache. The caller should indicate 
+ * the corresponding portion of SysCache that it wants to initialize 
+ * (specified by startid + ext_cachelength).
+ * XXX: unlike InitCatalogCache, we skip the OID binary search here since the
+ * size of extension catcache is rather small. But if it grows larger we 
+ * might consider supporting binary search for them as well.
+ */
+void
+InitExtensionCatalogCache(struct cachedesc *ext_cacheinfo, int startid, int ext_cachelength)
+{
+	int			cacheId;
+	int			i;
+
+	Assert(CacheInitialized);
+
+	for (i = 0; i < ext_cachelength; i++)
+	{
+		cacheId = startid + i;
+		SysCache[cacheId] = InitCatCache(cacheId,
+										 ext_cacheinfo[i].reloid,
+										 ext_cacheinfo[i].indoid,
+										 ext_cacheinfo[i].nkeys,
+										 ext_cacheinfo[i].key,
+										 ext_cacheinfo[i].nbuckets);
+		if (!SysCache[cacheId])
+			elog(ERROR, "could not initialize extension cache %u (%d)",
+				 ext_cacheinfo[i].reloid, cacheId);
+		/* see comments for RelationInvalidatesSnapshotsOnly */
+		Assert(!RelationInvalidatesSnapshotsOnly(ext_cacheinfo[i].reloid));
+	}
+}
+
+/*
  * InitCatalogCachePhase2 - finish initializing the caches
  *
  * Finish initializing all the caches, including necessary database
@@ -184,7 +210,7 @@ InitCatalogCachePhase2(void)
 
 	Assert(CacheInitialized);
 
-	for (cacheId = 0; cacheId < SysCacheSize; cacheId++)
+	for (cacheId = 0; cacheId < SysCacheNoExtensionSize; cacheId++)
 		InitCatCachePhase2(SysCache[cacheId], true);
 }
 
@@ -278,6 +304,12 @@ ReleaseSysCache(HeapTuple tuple)
  *
  * The returned tuple may be the subject of an uncommitted update, so this
  * doesn't prevent the "tuple concurrently updated" error.
+ *
+ * Note: For Babelfish, this function should not be used if the target tuple is
+ * for an ENR entry, as there is no physical tid for ENR catalog tuples (since ENR
+ * entries hold all catalog data internally in their cache). Use SearchSysCache1() instead
+ * to look up tuples for catalogs for ENR entries, and also skip the UnlockTuple() call
+ * in such cases.
  */
 HeapTuple
 SearchSysCacheLocked1(SysCacheIdentifier cacheId,
@@ -395,6 +427,9 @@ SearchSysCacheCopy(SysCacheIdentifier cacheId,
  * Meld SearchSysCacheLocked1 with SearchSysCacheCopy().  After the
  * caller's heap_update(), it should UnlockTuple(InplaceUpdateTupleLock) and
  * heap_freetuple().
+ * 
+ * See SearchSysCacheLocked1() for notes about ENR entries (do not use this 
+ * function for tuples related to ENR entries).
  */
 HeapTuple
 SearchSysCacheLockedCopy1(SysCacheIdentifier cacheId,
