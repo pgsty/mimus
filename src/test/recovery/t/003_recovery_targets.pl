@@ -207,11 +207,25 @@ my @start = (
 	'pg_ctl', 'start', '-w',
 	'--pgdata' => $shutdown->data_dir,
 	'--log' => $shutdown->logfile);
-command_like(\@start, qr/server shut down because of recovery target settings/,
-	'intentional shutdown at recovery target');
+# With hot_standby off, pg_ctl can observe PM_STATUS_STANDBY before
+# recovery reaches the target.  Wait for the actual shutdown before
+# testing the second start, or we could just hit a live postmaster.
+command_ok(\@start, 'start for intentional shutdown at recovery target');
+$shutdown->wait_for_log(qr/shutdown at recovery target/);
+my $pidfile = $shutdown->data_dir . '/postmaster.pid';
+foreach my $i (0 .. 10 * $PostgreSQL::Test::Utils::timeout_default)
+{
+	last if !-f $pidfile;
+	usleep(100_000);
+}
+ok(!-f $pidfile, 'postmaster exited after reaching recovery target');
 command_exit_is(
 	[ @start, '-o', '-c shared_preload_libraries=nonexistent_test_module' ],
 	1, 'failed restart after shutdown in recovery');
+like(
+	slurp_file($shutdown->logfile),
+	qr/FATAL: .*nonexistent_test_module/,
+	'restart failed because the requested module is missing');
 
 # Invalid recovery_target_timeline tests
 my ($result, $stdout, $stderr) = $node_primary->psql('postgres',
