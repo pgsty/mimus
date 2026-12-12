@@ -1,4 +1,6 @@
 # Copyright (c) 2022-2026, PostgreSQL Global Development Group
+# Portions Copyright (c) 2026, PGSTY PTE. LTD.
+# Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
 
 fe_utils_sources = files(
   'archive.c',
@@ -11,6 +13,7 @@ fe_utils_sources = files(
   'conditional.c',
   'connect_utils.c',
   'mbprint.c',
+  'mimus.c',
   'option_utils.c',
   'parallel_slot.c',
   'print.c',

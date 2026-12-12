@@ -6,6 +6,8 @@
  * Author: Magnus Hagander <magnus@hagander.net>
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * IDENTIFICATION
  *		  src/bin/pg_basebackup/streamutil.c
@@ -50,6 +52,44 @@ char	   *dbname = NULL;
 int			dbgetpassword = 0;	/* 0=auto, -1=never, 1=always */
 static char *password = NULL;
 PGconn	   *conn = NULL;
+
+/* Undefined configuration parameter on a replication connection. */
+static bool
+unknown_parameter(PGresult *res)
+{
+	const char *code = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+
+	return PQresultStatus(res) == PGRES_FATAL_ERROR && code &&
+		strcmp(code, "42704") == 0;
+}
+
+void
+CheckMimusWalStreaming(PGconn *connection)
+{
+	PGresult   *res;
+	bool		legacy_tde;
+
+	if (PQserverVersion(connection) < MINIMUM_VERSION_FOR_SHOW_CMD)
+		return;
+	res = PQexec(connection, "SHOW mimus_wal_requires_tde");
+	legacy_tde = unknown_parameter(res);
+	if (legacy_tde)
+	{
+		/* Older TDE servers cannot report whether earlier WAL was encrypted. */
+		PQclear(res);
+		res = PQexec(connection, "SHOW pg_tde.wal_encrypt");
+		if (unknown_parameter(res))
+		{
+			PQclear(res);
+			return;
+		}
+	}
+	if (PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) != 1)
+		pg_fatal("could not determine source WAL encryption: %s", PQerrorMessage(connection));
+	if (legacy_tde || strcmp(PQgetvalue(res, 0, 0), "off") != 0)
+		pg_fatal("WAL from this source may be encrypted; use pg_tde_basebackup -E -Fp -X stream");
+	PQclear(res);
+}
 
 /*
  * Connect to the server. Returns a valid PGconn pointer if connected,

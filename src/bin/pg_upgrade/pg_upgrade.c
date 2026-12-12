@@ -4,6 +4,8 @@
  *	main source file
  *
  *	Copyright (c) 2010-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *	src/bin/pg_upgrade/pg_upgrade.c
  */
 
@@ -47,6 +49,7 @@
 #include "catalog/pg_class_d.h"
 #include "common/file_perm.h"
 #include "common/logging.h"
+#include "fe_utils/mimus.h"
 #include "common/restricted_token.h"
 #include "fe_utils/string_utils.h"
 #include "pg_upgrade.h"
@@ -108,6 +111,10 @@ main(int argc, char **argv)
 
 	adjust_data_dir(&old_cluster);
 	adjust_data_dir(&new_cluster);
+	mimus_tde_guard(argv[0], old_cluster.pgdata, true,
+					_("Use logical dump and restore to migrate an encrypted cluster."));
+	mimus_tde_guard(argv[0], new_cluster.pgdata, true,
+					_("Use logical dump and restore to migrate an encrypted cluster."));
 
 	/*
 	 * Set mask based on PGDATA permissions, needed for the creation of the

@@ -4680,6 +4680,7 @@ update_auto_conf(AlterSystemStmt *stmt, const char *value,
 	const char *name = stmt ? stmt->setstmt->name : NULL;
 	bool		resetall = stmt && name == NULL;
 	bool		saved_fsync = enableFsync;
+	unsigned	present = 0;
 	const char *marker;
 	ConfigVariable *head = NULL;
 	ConfigVariable *tail = NULL;
@@ -4696,7 +4697,20 @@ update_auto_conf(AlterSystemStmt *stmt, const char *value,
 		LWLockAcquire(AutoFileLock, LW_EXCLUSIVE);
 
 	marker = MimusReadAutoConf(&head, &tail, resetall,
-							  stmt && !resetall ? NULL : &add_features);
+							  stmt && !resetall ? NULL : &present);
+	if (!stmt)
+	{
+		if ((add_features & ~present) == 0)
+		{
+			FreeConfigVariables(head);
+			if (!startup)
+				LWLockRelease(AutoFileLock);
+			return;
+		}
+		/* MimusReadAutoConf returns the canonical union of its input and
+		 * the declarations on disk. Reuse the already parsed settings. */
+		marker = MimusFeatureList(present | add_features);
+	}
 	if (stmt && !resetall)
 		replace_auto_config_value(&head, &tail, name, value);
 	else if (marker)

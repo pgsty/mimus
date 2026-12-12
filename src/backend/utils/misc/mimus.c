@@ -1,10 +1,17 @@
 /* Mimus feature checks. Copyright (c) 2026, PGSTY PTE. LTD. */
 #include "postgres.h"
 
+#include <sys/stat.h>
+
+#include "access/xlog_internal.h"
+#include "access/xlog_smgr.h"
 #include "guc_internal.h"
 #include "miscadmin.h"
 #include "storage/fd.h"
+#include "storage/smgr.h"
+#include "tcop/utility.h"
 #include "utils/conffiles.h"
+#include "utils/guc_tables.h"
 #include "utils/mimus.h"
 #include "utils/varlena.h"
 
@@ -26,13 +33,46 @@ MimusExtensionFeature(const char *name)
 static unsigned
 MimusStartupDependencies(void)
 {
+	struct config_generic *guc = find_option("pg_tde.wal_encrypt", false, true, DEBUG5);
+
+	if (guc && guc->vartype == PGC_BOOL && *guc->_bool.variable)
+		return MIMUS_TDE;
 	return 0;
+}
+
+/* Percona creates wal_keys when the first encrypted WAL range starts.
+ * After encryption is turned off, a backup can still span that range. */
+const char *
+show_mimus_wal_requires_tde(void)
+{
+	struct stat st;
+	char		path[MAXPGPATH];
+
+	if (DataDir == NULL)
+		return "off";
+	if (MimusStartupDependencies() & MIMUS_TDE)
+		return "on";
+	snprintf(path, sizeof(path), "%s/pg_tde/wal_keys", DataDir);
+	if (stat(path, &st) == 0)
+		return "on";
+	if (errno != ENOENT)
+		ereport(ERROR, (errcode_for_file_access(),
+						errmsg("could not stat file \"%s\": %m", path)));
+	return "off";
 }
 
 static unsigned
 MimusAvailableFeatures(bool ready)
 {
-	return 0;
+	unsigned	features = 0;
+
+	/* Percona installs relation and redo methods at preload, WAL at shmem startup. */
+	if (RmgrIdExists(MIMUS_TDE_RMGR_ID) &&
+		strcmp(RmgrTable[MIMUS_TDE_RMGR_ID].rm_name, "pg_tde") == 0 &&
+		SmgrIsSelected("tde") && (!ready || XLogHasCustomSmgr()))
+		features |= MIMUS_TDE;
+
+	return features;
 }
 
 /* Read the same syntax that the server uses, including PostgreSQL quoting. */
@@ -66,8 +106,8 @@ parse_auto_conf(ConfigVariable **head, ConfigVariable **tail, bool resetall)
 	FreeFile(file);
 }
 
-static const char *
-feature_list(unsigned mask)
+const char *
+MimusFeatureList(unsigned mask)
 {
 	/* These strings are also returned by the GUC show hook. */
 	static const char *const values[] = {
@@ -129,11 +169,11 @@ MimusReadAutoConf(ConfigVariable **head, ConfigVariable **tail,
 		FreeConfigVariables(*head);
 		*head = *tail = NULL;
 	}
-	return features && *features ? feature_list(*features) : NULL;
+	return features && *features ? MimusFeatureList(*features) : NULL;
 }
 
-unsigned
-MimusRequiredFeatures(void)
+static unsigned
+read_declared_features(void)
 {
 	ConfigVariable *head = NULL;
 	ConfigVariable *tail = NULL;
@@ -146,10 +186,32 @@ MimusRequiredFeatures(void)
 	return mask;
 }
 
+/* Older standby and backup directories may predate marker propagation. */
+static unsigned
+physical_dependencies(void)
+{
+	int			found;
+
+	if (!DataDir)
+		return 0;
+	found = mimus_tde_key_files(DataDir);
+	if (found < 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not inspect TDE metadata in directory \"%s/pg_tde\": %m", DataDir)));
+	return found ? MIMUS_TDE : 0;
+}
+
+unsigned
+MimusRequiredFeatures(void)
+{
+	return read_declared_features() | physical_dependencies();
+}
+
 const char *
 show_mimus_required_features(void)
 {
-	return feature_list(MimusRequiredFeatures());
+	return MimusFeatureList(MimusRequiredFeatures());
 }
 
 void
@@ -163,7 +225,7 @@ MimusCheckFeatures(unsigned required, bool ready)
 	if (missing)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("cluster requires unavailable feature(s): %s", feature_list(missing)),
+				 errmsg("cluster requires unavailable feature(s): %s", MimusFeatureList(missing)),
 				 errdetail("Data directory: %s", DataDir)));
 }
 
@@ -171,11 +233,22 @@ MimusCheckFeatures(unsigned required, bool ready)
 unsigned
 MimusPrepareStartup(void)
 {
-	unsigned	activate = MimusStartupDependencies();
-	unsigned	required = MimusRequiredFeatures() | activate;
+	unsigned	activate = MimusStartupDependencies() | physical_dependencies();
+	unsigned	declared = read_declared_features();
+	unsigned	required = declared | activate;
+
+	/* A pre-audit pg_tde installs its resource manager but relies on SQL
+	 * event triggers for storage policy. Reject the pair before shmem init. */
+	if (RmgrIdExists(MIMUS_TDE_RMGR_ID) &&
+		strcmp(RmgrTable[MIMUS_TDE_RMGR_ID].rm_name, "pg_tde") == 0 &&
+		tde_storage_ddl_hook == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pg_tde does not provide the required storage DDL hook"),
+				 errhint("Install pg_tde built for this Mimus kernel.")));
 
 	MimusCheckFeatures(required, false);
-	if (activate)
+	if (activate & ~declared)
 		MimusRequireFeatures(activate, true);
 	return required;
 }

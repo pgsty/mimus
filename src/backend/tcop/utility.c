@@ -67,6 +67,8 @@
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 
+tde_storage_ddl_hook_type tde_storage_ddl_hook = NULL;
+
 /* Hook for plugins to get control in ProcessUtility() */
 ProcessUtility_hook_type ProcessUtility_hook = NULL;
 
@@ -1112,7 +1114,11 @@ ProcessUtilitySlow(ParseState *pstate,
 	PG_TRY();
 	{
 		if (isCompleteQuery)
+		{
+			if (tde_storage_ddl_hook)
+				tde_storage_ddl_hook(parsetree, true);
 			EventTriggerDDLCommandStart(parsetree);
+		}
 
 		switch (nodeTag(parsetree))
 		{
@@ -1947,6 +1953,8 @@ ProcessUtilitySlow(ParseState *pstate,
 		if (isCompleteQuery)
 		{
 			EventTriggerSQLDrop(parsetree);
+			if (tde_storage_ddl_hook)
+				tde_storage_ddl_hook(parsetree, false);
 			EventTriggerDDLCommandEnd(parsetree);
 		}
 	}

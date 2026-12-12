@@ -1,4 +1,6 @@
 /*
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  * pg_controldata
  *
  * reads the data from the control file located at $PGDATA/XLOG_CONTROL_FILE.
@@ -26,6 +28,7 @@
 #include "catalog/pg_control.h"
 #include "common/controldata_utils.h"
 #include "common/logging.h"
+#include "fe_utils/mimus.h"
 #include "getopt_long.h"
 #include "pg_getopt.h"
 
@@ -166,6 +169,7 @@ main(int argc, char *argv[])
 	}
 
 	/* get a copy of the control file */
+	mimus_tde_guard(argv[0], DataDir, false, NULL);
 	ControlFile = get_controlfile(DataDir, &crc_ok);
 	if (ControlFile->pg_control_version != PG_CONTROL_VERSION)
 	{

@@ -7,6 +7,8 @@
 #
 # Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 # Portions Copyright (c) 1994, Regents of the University of California
+# Portions Copyright (c) 2026, PGSTY PTE. LTD.
+# Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
 #
 # IDENTIFICATION
 #    src/fe_utils/Makefile
@@ -30,6 +32,7 @@ OBJS = \
 	conditional.o \
 	connect_utils.o \
 	mbprint.o \
+	mimus.o \
 	option_utils.o \
 	parallel_slot.o \
 	print.o \

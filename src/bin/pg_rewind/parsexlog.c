@@ -5,6 +5,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *-------------------------------------------------------------------------
  */
@@ -338,6 +340,8 @@ SimpleXLogPageRead(XLogReaderState *xlogreader, XLogRecPtr targetPagePtr,
 			 * Since we have restore_command, then try to retrieve missing WAL
 			 * file from the archive.
 			 */
+			if (target_requires_tde)
+				pg_fatal("cannot restore missing WAL into a TDE target, including during a dry run");
 			xlogreadfd = RestoreArchivedFile(xlogreader->segcxt.ws_dir,
 											 xlogfname,
 											 WalSegSz,

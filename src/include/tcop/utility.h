@@ -67,6 +67,10 @@ typedef struct AlterTableUtilityContext
 	 COMMAND_OK_IN_PARALLEL_MODE)
 #define COMMAND_IS_NOT_READ_ONLY	0
 
+/* Storage policy must also run when SQL event triggers are disabled. */
+typedef void (*tde_storage_ddl_hook_type) (Node *parsetree, bool before);
+extern PGDLLIMPORT tde_storage_ddl_hook_type tde_storage_ddl_hook;
+
 /* Hook for plugins to get control in ProcessUtility() */
 typedef void (*ProcessUtility_hook_type) (PlannedStmt *pstmt,
 										  const char *queryString,

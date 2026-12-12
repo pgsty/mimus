@@ -3,6 +3,8 @@
 # Makefile for src/bin/pg_controldata
 #
 # Copyright (c) 1998-2026, PostgreSQL Global Development Group
+# Portions Copyright (c) 2026, PGSTY PTE. LTD.
+# Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
 #
 # src/bin/pg_controldata/Makefile
 #
@@ -19,9 +21,11 @@ OBJS = \
 	$(WIN32RES) \
 	pg_controldata.o
 
+LDFLAGS_INTERNAL += -L$(top_builddir)/src/fe_utils -lpgfeutils $(libpq_pgport)
+
 all: pg_controldata
 
-pg_controldata: $(OBJS) | submake-libpgport
+pg_controldata: $(OBJS) | submake-libpq submake-libpgport submake-libpgfeutils
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) $(LDFLAGS_EX) $(LIBS) -o $@$(X)
 
 install: all installdirs

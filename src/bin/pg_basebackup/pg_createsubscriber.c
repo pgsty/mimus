@@ -4,6 +4,8 @@
  *	  Create a new logical replica from a standby server
  *
  * Copyright (c) 2024-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * IDENTIFICATION
  *	  src/bin/pg_basebackup/pg_createsubscriber.c
@@ -23,6 +25,7 @@
 #include "common/file_perm.h"
 #include "common/file_utils.h"
 #include "common/logging.h"
+#include "fe_utils/mimus.h"
 #include "common/pg_prng.h"
 #include "common/restricted_token.h"
 #include "datatype/timestamp.h"
@@ -2454,6 +2457,9 @@ main(int argc, char **argv)
 		pg_log_error_hint("Try \"%s --help\" for more information.", progname);
 		exit(1);
 	}
+
+	mimus_tde_guard(argv[0], subscriber_dir, true,
+					_("Converting a TDE standby to a subscriber is unsupported."));
 
 	/* If socket directory is not provided, use the current directory */
 	if (opt.socket_dir == NULL)

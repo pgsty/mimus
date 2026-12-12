@@ -3,6 +3,8 @@
  * pg_waldump.c - decode and display WAL
  *
  * Copyright (c) 2013-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * IDENTIFICATION
  *		  src/bin/pg_waldump/pg_waldump.c
@@ -27,6 +29,7 @@
 #include "common/file_perm.h"
 #include "common/file_utils.h"
 #include "common/logging.h"
+#include "fe_utils/mimus.h"
 #include "common/relpath.h"
 #include "getopt_long.h"
 #include "pg_waldump.h"
@@ -1359,6 +1362,20 @@ main(int argc, char **argv)
 		waldir = identify_target_directory(waldir, NULL, &private.segsize);
 
 	/* we don't know what to print */
+	/* A detached WAL archive has no associated cluster declaration. */
+	if (waldir)
+	{
+		char *parent = make_absolute_path(waldir);
+		const char *base = last_dir_separator(parent);
+
+		if (base && strcmp(base + 1, XLOGDIR) == 0)
+		{
+			get_parent_directory(parent);
+			mimus_tde_guard(argv[0], parent, false, NULL);
+		}
+		pfree(parent);
+	}
+
 	if (!XLogRecPtrIsValid(private.startptr))
 	{
 		pg_log_error("no start WAL location given");

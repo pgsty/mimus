@@ -624,6 +624,7 @@ static char *client_encoding_string;
 static char *datestyle_string;
 static char *server_encoding_string;
 static char *server_version_string;
+static bool mimus_wal_requires_tde;
 static char *mimus_required_features_string;
 static int	server_version_num;
 static char *debug_io_direct_string;

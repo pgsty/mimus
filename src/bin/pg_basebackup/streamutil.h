@@ -3,6 +3,8 @@
  * streamutil.h
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * IDENTIFICATION
  *		  src/bin/pg_basebackup/streamutil.h
@@ -30,6 +32,7 @@ extern int	WalSegSz;
 extern PGconn *conn;
 
 extern PGconn *GetConnection(void);
+extern void CheckMimusWalStreaming(PGconn *connection);
 
 /* Replication commands */
 extern bool CreateReplicationSlot(PGconn *conn, const char *slot_name,

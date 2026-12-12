@@ -6,6 +6,8 @@
  * Author: Magnus Hagander <magnus@hagander.net>
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * IDENTIFICATION
  *		  src/bin/pg_basebackup/pg_receivewal.c
@@ -513,6 +515,7 @@ StreamLog(void)
 		/* Error message already written in GetConnection() */
 		return;
 
+	CheckMimusWalStreaming(conn);
 	if (!CheckServerVersionForStreaming(conn))
 	{
 		/*

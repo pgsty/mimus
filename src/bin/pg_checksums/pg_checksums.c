@@ -5,6 +5,8 @@
  *	  cluster
  *
  * Copyright (c) 2010-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * IDENTIFICATION
  *	  src/bin/pg_checksums/pg_checksums.c
@@ -23,6 +25,7 @@
 #include "common/controldata_utils.h"
 #include "common/file_utils.h"
 #include "common/logging.h"
+#include "fe_utils/mimus.h"
 #include "common/relpath.h"
 #include "fe_utils/option_utils.h"
 #include "fe_utils/version.h"
@@ -449,6 +452,7 @@ main(int argc, char *argv[])
 	int			c;
 	int			option_index;
 	bool		crc_ok;
+	bool		requires_tde;
 	uint32		major_version;
 	char	   *version_str;
 
@@ -560,6 +564,9 @@ main(int argc, char *argv[])
 		exit(1);
 	}
 
+	requires_tde = mimus_tde_guard(argv[0], DataDir, mode != PG_MODE_CHECK,
+								_("Use pg_tde_checksums for this cluster."));
+
 	/* Read the control file and check compatibility */
 	ControlFile = get_controlfile(DataDir, &crc_ok);
 	if (!crc_ok)
@@ -664,5 +671,10 @@ main(int argc, char *argv[])
 			printf(_("Checksums disabled in cluster\n"));
 	}
 
+	if (requires_tde)
+	{
+		pg_log_warning("encrypted pages require verification with pg_tde_checksums");
+		return 1;
+	}
 	return 0;
 }

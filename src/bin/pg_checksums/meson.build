@@ -1,4 +1,6 @@
 # Copyright (c) 2022-2026, PostgreSQL Global Development Group
+# Portions Copyright (c) 2026, PGSTY PTE. LTD.
+# Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
 
 pg_checksums_sources = files(
   'pg_checksums.c',
@@ -13,7 +15,7 @@ endif
 pg_checksums = executable('pg_checksums',
   pg_checksums_sources,
   include_directories: [timezone_inc],
-  dependencies: [frontend_code],
+  dependencies: [frontend_code, libpq],
   kwargs: default_bin_args,
 )
 bin_targets += pg_checksums
@@ -26,6 +28,7 @@ tests += {
     'tests': [
       't/001_basic.pl',
       't/002_actions.pl',
+      't/003_mimus.pl',
     ],
   },
 }

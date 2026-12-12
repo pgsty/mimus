@@ -6,6 +6,7 @@
 
 #define MIMUS_FEATURE_GUC "mimus_required_features"
 #define MIMUS_TDE       (1U << 0)
+#define MIMUS_TDE_RMGR_ID 140
 #define MIMUS_MYSQL     (1U << 1)
 #define MIMUS_BABELFISH (1U << 2)
 
@@ -43,16 +44,22 @@ MimusConfigHasDirective(FILE *file)
 	return false;
 }
 
+/* Return -1 on I/O error, 0 if absent, 1 if key material is present. */
+extern int mimus_tde_key_files(const char *pgdata);
+extern bool mimus_tde_metadata_name(const char *name);
+
 struct ConfigVariable;
 
 extern const char *MimusReadAutoConf(struct ConfigVariable **head,
 									 struct ConfigVariable **tail,
 									 bool resetall, unsigned *features);
+extern const char *MimusFeatureList(unsigned mask);
 extern unsigned MimusExtensionFeature(const char *name);
 extern void MimusRequireFeatures(unsigned features, bool startup);
 extern void MimusCheckFeatures(unsigned required, bool ready);
 extern unsigned MimusPrepareStartup(void);
 extern unsigned MimusRequiredFeatures(void);
 extern const char *show_mimus_required_features(void);
+extern const char *show_mimus_wal_requires_tde(void);
 
 #endif

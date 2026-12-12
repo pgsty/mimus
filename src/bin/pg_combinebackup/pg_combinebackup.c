@@ -4,6 +4,8 @@
  *		Combine incremental backups with prior backups.
  *
  * Copyright (c) 2017-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * IDENTIFICATION
  *	  src/bin/pg_combinebackup/pg_combinebackup.c
@@ -31,6 +33,8 @@
 #include "common/file_perm.h"
 #include "common/file_utils.h"
 #include "common/logging.h"
+#include "common/string.h"
+#include "fe_utils/mimus.h"
 #include "common/relpath.h"
 #include "copy_file.h"
 #include "fe_utils/option_utils.h"
@@ -40,6 +44,7 @@
 #include "load_manifest.h"
 #include "reconstruct.h"
 #include "write_manifest.h"
+#include "utils/mimus.h"
 
 /* Incremental file naming convention. */
 #define INCREMENTAL_PREFIX			"INCREMENTAL."
@@ -103,6 +108,7 @@ static cb_cleanup_dir *cleanup_dir_list = NULL;
 
 static void add_tablespace_mapping(cb_options *opt, char *arg);
 static StringInfo check_backup_label_files(int n_backups, char **backup_dirs);
+static void check_tde_backup_chain(const char *prog, int n_backups, char **dirs);
 static uint64 check_control_files(int n_backups, char **backup_dirs);
 static void check_input_dir_permissions(char *dir);
 static void cleanup_directories_atexit(void);
@@ -277,6 +283,11 @@ main(int argc, char *argv[])
 #endif
 	}
 
+	mimus_tde_guard(argv[0], opt.output, !opt.dry_run,
+					_("Specify a new, empty output directory."));
+	n_backups = argc - optind;
+	check_tde_backup_chain(argv[0], n_backups, argv + optind);
+
 	/* Read the server version from the final backup. */
 	pgdata = argv[argc - 1];
 	version = get_pg_version(pgdata, NULL);
@@ -286,7 +297,6 @@ main(int argc, char *argv[])
 				 GET_PG_MAJORVERSION_NUM(version), pgdata, "PG_VERSION");
 
 	/* Sanity-check control files. */
-	n_backups = argc - optind;
 	system_identifier = check_control_files(n_backups, argv + optind);
 
 	/* Sanity-check backup_label files, and get the contents of the last one. */
@@ -607,6 +617,75 @@ check_backup_label_files(int n_backups, char **backup_dirs)
 	 * backup_label from the last directory specified on the command line).
 	 */
 	return lastbuf;
+}
+
+/* Compare the actual map and provider files before creating the output.
+ * Identical map bytes allow the normal same-key incremental path, including
+ * for pre-existing archives whose manifests use CRC32C or omit checksums. */
+static int
+check_tde_backup_files(const char *dir, const char *base, bool first)
+{
+	char	   *path = psprintf("%s/pg_tde", dir);
+	DIR		   *dp = opendir(path);
+	struct dirent *de;
+	int			count = 0;
+	bool		has_map = false;
+
+	if (dp == NULL)
+		pg_fatal("could not open TDE metadata directory \"%s\": %m", path);
+	while (errno = 0, (de = readdir(dp)) != NULL)
+	{
+		char	   *file;
+		struct stat st;
+
+		if (!mimus_tde_metadata_name(de->d_name))
+			continue;
+		if (strcmp(de->d_name, "wal_keys") == 0)
+			pg_fatal("combining backups containing encrypted WAL is unsupported; use pg_tde_basebackup");
+		file = psprintf("%s/%s", path, de->d_name);
+		if (lstat(file, &st) < 0 || !S_ISREG(st.st_mode))
+			pg_fatal("could not verify regular TDE metadata file \"%s\"", file);
+		if (!first)
+		{
+			char	   *basefile = psprintf("%s/pg_tde/%s", base, de->d_name);
+			struct stat base_st;
+
+			if (lstat(basefile, &base_st) < 0 || !S_ISREG(base_st.st_mode) ||
+				base_st.st_size != st.st_size || !same_file_contents(basefile, file))
+				pg_fatal("TDE key metadata differs between input backups; take a new full backup");
+			pfree(basefile);
+		}
+		has_map |= pg_str_endswith(de->d_name, "_keys");
+		count++;
+		pfree(file);
+	}
+	if (errno != 0)
+		pg_fatal("could not read directory \"%s\": %m", path);
+	if (closedir(dp) != 0)
+		pg_fatal("could not close directory \"%s\": %m", path);
+	if (!has_map)
+		pg_fatal("TDE relation key maps could not be verified; take a new full backup");
+	pfree(path);
+	return count;
+}
+
+static void
+check_tde_backup_chain(const char *prog, int n_backups, char **dirs)
+{
+	int			protected = 0;
+	int			count;
+
+	for (int i = 0; i < n_backups; i++)
+		if (mimus_tde_guard(prog, dirs[i], false, NULL))
+			protected++;
+	if (protected == 0)
+		return;
+	if (protected != n_backups)
+		pg_fatal("input backups span TDE activation; take a new full backup");
+	count = check_tde_backup_files(dirs[0], dirs[0], true);
+	for (int i = 1; i < n_backups; i++)
+		if (check_tde_backup_files(dirs[i], dirs[0], false) != count)
+			pg_fatal("TDE key metadata differs between input backups; take a new full backup");
 }
 
 /*

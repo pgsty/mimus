@@ -4,6 +4,8 @@
  *	  code for taking a base backup and streaming it to a standby
  *
  * Portions Copyright (c) 2010-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * IDENTIFICATION
  *	  src/backend/backup/basebackup.c
@@ -40,14 +42,17 @@
 #include "replication/slot.h"
 #include "replication/walsender.h"
 #include "replication/walsender_private.h"
+#include "storage/backup_page.h"
 #include "storage/bufpage.h"
 #include "storage/checksum.h"
 #include "storage/dsm_impl.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/reinit.h"
+#include "storage/smgr.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/memutils.h"
 #include "utils/ps_status.h"
 #include "utils/relcache.h"
 #include "utils/resowner.h"
@@ -80,7 +85,22 @@ typedef struct
 	pg_compress_algorithm compression;
 	pg_compress_specification compression_specification;
 	pg_checksum_type manifest_checksum_type;
+	bool		noverify_checksums;
 } basebackup_options;
+
+typedef struct BaseBackupVerifyContext
+{
+	bool		verify_checksums;
+	const BackupPageDecoderProvider *provider;
+	void	   *provider_ctx;
+} BaseBackupVerifyContext;
+
+typedef enum BaseBackupPageVerifyStatus
+{
+	BB_PAGE_OK = 0,
+	BB_PAGE_CHECKSUM_MISMATCH,
+	BB_PAGE_NEW_NONZERO,
+} BaseBackupPageVerifyStatus;
 
 #define TAR_NUM_TERMINATION_BLOCKS 2
 
@@ -89,30 +109,48 @@ StaticAssertDecl(TAR_NUM_TERMINATION_BLOCKS * TAR_BLOCK_SIZE <= BLCKSZ,
 
 static int64 sendTablespace(bbsink *sink, char *path, Oid spcoid, bool sizeonly,
 							struct backup_manifest_info *manifest,
-							IncrementalBackupInfo *ib);
+							IncrementalBackupInfo *ib,
+							const BaseBackupVerifyContext *vctx);
 static int64 sendDir(bbsink *sink, const char *path, int basepathlen, bool sizeonly,
 					 List *tablespaces, bool sendtblspclinks,
 					 backup_manifest_info *manifest, Oid spcoid,
-					 IncrementalBackupInfo *ib);
+					 IncrementalBackupInfo *ib,
+					 const BaseBackupVerifyContext *vctx);
 static bool sendFile(bbsink *sink, const char *readfilename, const char *tarfilename,
 					 const struct stat *statbuf, bool missing_ok,
 					 Oid dboid, Oid spcoid, RelFileNumber relfilenumber,
-					 unsigned segno,
+					 ForkNumber forknum, unsigned segno,
 					 backup_manifest_info *manifest,
 					 unsigned num_incremental_blocks,
 					 BlockNumber *incremental_blocks,
-					 unsigned truncation_block_length);
+					 unsigned truncation_block_length,
+					 const BaseBackupVerifyContext *vctx);
+static bool sendFile_internal(bbsink *sink, const char *readfilename,
+							  const char *tarfilename, int fd,
+							  struct stat *filestat, Oid dboid, Oid spcoid,
+							  RelFileNumber relfilenumber, ForkNumber forknum,
+							  unsigned segno, backup_manifest_info *manifest,
+							  unsigned num_incremental_blocks,
+							  BlockNumber *incremental_blocks,
+							  unsigned truncation_block_length,
+							  bool verify_checksum,
+							  backup_page_decode_cb decode_fn,
+							  void *file_ctx);
 static off_t read_file_data_into_buffer(bbsink *sink,
 										const char *readfilename, int fd,
 										off_t offset, size_t length,
+										ForkNumber forknum,
 										BlockNumber blkno,
 										bool verify_checksum,
+										backup_page_decode_cb decode_fn,
+										void *file_ctx,
 										int *checksum_failures);
 static void push_to_sink(bbsink *sink, pg_checksum_context *checksum_ctx,
 						 size_t *bytes_done, void *data, size_t length);
-static bool verify_page_checksum(Page page, XLogRecPtr start_lsn,
-								 BlockNumber blkno,
-								 uint16 *expected_checksum);
+static BaseBackupPageVerifyStatus verify_page_checksum(Page page,
+													   XLogRecPtr start_lsn,
+													   BlockNumber blkno,
+													   uint16 *expected_checksum);
 static void sendFileWithContent(bbsink *sink, const char *filename,
 								const char *content, int len,
 								backup_manifest_info *manifest);
@@ -122,11 +160,15 @@ static int64 _tarWriteHeader(bbsink *sink, const char *filename,
 static void _tarWritePadding(bbsink *sink, int len);
 static void convert_link_to_directory(const char *pathbuf, struct stat *statbuf);
 static void perform_base_backup(basebackup_options *opt, bbsink *sink,
-								IncrementalBackupInfo *ib);
+								IncrementalBackupInfo *ib,
+								const BaseBackupVerifyContext *vctx);
 static void parse_basebackup_options(List *options, basebackup_options *opt);
 static int	compareWalFileNames(const ListCell *a, const ListCell *b);
 static ssize_t basebackup_read_file(int fd, char *buf, size_t nbytes, off_t offset,
 									const char *filename, bool partial_read_ok);
+
+/* Active storage-manager page decoder for online backup checksum verification. */
+const BackupPageDecoderProvider *backup_page_decoder_provider = NULL;
 
 /* Was the backup currently in-progress initiated in recovery mode? */
 static bool backup_started_in_recovery = false;
@@ -134,8 +176,34 @@ static bool backup_started_in_recovery = false;
 /* Total number of checksum failures during base backup. */
 static long long int total_checksum_failures;
 
-/* Do not verify checksums. */
-static bool noverify_checksums = false;
+/*
+ * Register the storage-manager backup page decoder used when verifying
+ * data checksums during online base backups.  Must be called during
+ * shared_preload_libraries initialization so walsender processes observe a
+ * consistent provider.
+ */
+void
+RegisterBackupPageDecoderProvider(const BackupPageDecoderProvider *provider)
+{
+	if (!process_shared_preload_libraries_in_progress)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("backup page decoder providers must be registered during shared preload")));
+
+	if (provider == NULL ||
+		provider->abi_version != BACKUP_PAGE_DECODER_ABI_VERSION ||
+		provider->struct_size != sizeof(BackupPageDecoderProvider) ||
+		provider->smgr_name == NULL || provider->smgr_name[0] == '\0' ||
+		provider->prepare_file == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid backup page decoder provider registration")));
+
+	if (backup_page_decoder_provider != NULL)
+		elog(FATAL, "Another backup page decoder provider is already registered.");
+
+	backup_page_decoder_provider = provider;
+}
 
 /*
  * Definition of one element part of an exclusion list, used for paths part
@@ -241,7 +309,8 @@ static const struct exclude_list_item excludeFiles[] =
  */
 static void
 perform_base_backup(basebackup_options *opt, bbsink *sink,
-					IncrementalBackupInfo *ib)
+					IncrementalBackupInfo *ib,
+					const BaseBackupVerifyContext *vctx)
 {
 	bbsink_state state;
 	XLogRecPtr	endptr;
@@ -316,10 +385,10 @@ perform_base_backup(basebackup_options *opt, bbsink *sink,
 
 				if (tmp->path == NULL)
 					tmp->size = sendDir(sink, ".", 1, true, state.tablespaces,
-										true, NULL, InvalidOid, ib);
+										true, NULL, InvalidOid, ib, vctx);
 				else
 					tmp->size = sendTablespace(sink, tmp->path, tmp->oid, true,
-											   NULL, ib);
+											   NULL, ib, vctx);
 				state.bytes_total += tmp->size;
 			}
 			state.bytes_total_is_valid = true;
@@ -359,7 +428,7 @@ perform_base_backup(basebackup_options *opt, bbsink *sink,
 
 				/* Then the bulk of the files... */
 				sendDir(sink, ".", 1, false, state.tablespaces,
-						sendtblspclinks, &manifest, InvalidOid, ib);
+						sendtblspclinks, &manifest, InvalidOid, ib, vctx);
 
 				/* ... and pg_control after everything else. */
 				LWLockAcquire(ControlFileLock, LW_SHARED);
@@ -386,7 +455,8 @@ perform_base_backup(basebackup_options *opt, bbsink *sink,
 
 				bbsink_begin_archive(sink, archive_name);
 
-				sendTablespace(sink, ti->path, ti->oid, false, &manifest, ib);
+				sendTablespace(sink, ti->path, ti->oid, false, &manifest, ib,
+							   vctx);
 			}
 
 			/*
@@ -644,8 +714,8 @@ perform_base_backup(basebackup_options *opt, bbsink *sink,
 						 errmsg("could not stat file \"%s\": %m", pathbuf)));
 
 			sendFile(sink, pathbuf, pathbuf, &statbuf, false,
-					 InvalidOid, InvalidOid, InvalidRelFileNumber, 0,
-					 &manifest, 0, NULL, 0);
+					 InvalidOid, InvalidOid, InvalidRelFileNumber,
+					 InvalidForkNumber, 0, &manifest, 0, NULL, 0, vctx);
 
 			/* unconditionally mark file as archived */
 			StatusFilePath(pathbuf, fname, ".done");
@@ -842,7 +912,7 @@ parse_basebackup_options(List *options, basebackup_options *opt)
 				ereport(ERROR,
 						(errcode(ERRCODE_SYNTAX_ERROR),
 						 errmsg("duplicate option \"%s\"", defel->defname)));
-			noverify_checksums = !defGetBoolean(defel);
+			opt->noverify_checksums = !defGetBoolean(defel);
 			o_noverify_checksums = true;
 		}
 		else if (strcmp(defel->defname, "manifest") == 0)
@@ -1003,7 +1073,10 @@ void
 SendBaseBackup(BaseBackupCmd *cmd, IncrementalBackupInfo *ib)
 {
 	basebackup_options opt;
-	bbsink	   *sink;
+	bbsink	   *volatile sink = NULL;
+	BaseBackupVerifyContext vctx;
+	void	   *volatile provider_ctx = NULL;
+	volatile bool begin_completed = false;
 	SessionBackupState status = get_backup_status();
 
 	if (status == SESSION_BACKUP_RUNNING)
@@ -1013,67 +1086,104 @@ SendBaseBackup(BaseBackupCmd *cmd, IncrementalBackupInfo *ib)
 
 	parse_basebackup_options(cmd->options, &opt);
 
-	WalSndSetState(WALSNDSTATE_BACKUP);
+	vctx.verify_checksums = (!opt.noverify_checksums && DataChecksumsEnabled());
+	vctx.provider = NULL;
+	vctx.provider_ctx = NULL;
 
-	if (update_process_title)
+	/*
+	 * Verify online page decoding capability before allocating backup state or
+	 * starting backup mode so a mismatched custom storage manager fails
+	 * explicitly instead of silently verifying ciphertext.
+	 */
+	if (vctx.verify_checksums && SmgrIsSelected("tde"))
 	{
-		char		activitymsg[50];
+		const BackupPageDecoderProvider *p = backup_page_decoder_provider;
 
-		snprintf(activitymsg, sizeof(activitymsg), "sending backup \"%s\"",
-				 opt.label);
-		set_ps_display(activitymsg);
+		if (p == NULL ||
+			p->abi_version != BACKUP_PAGE_DECODER_ABI_VERSION ||
+			p->struct_size != sizeof(BackupPageDecoderProvider) ||
+			p->smgr_name == NULL ||
+			strcmp(p->smgr_name, "tde") != 0 ||
+			p->prepare_file == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("active storage manager \"tde\" requires a compatible backup page decoder for online checksum verification"),
+					 errhint("Ensure a matching pg_tde library is preloaded, or disable checksum verification with --no-verify-checksums.")));
+
+		vctx.provider = p;
 	}
 
-	/*
-	 * If we're asked to perform an incremental backup and the user has not
-	 * supplied a manifest, that's an ERROR.
-	 *
-	 * If we're asked to perform a full backup and the user did supply a
-	 * manifest, just ignore it.
-	 */
-	if (!opt.incremental)
-		ib = NULL;
-	else if (ib == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("must UPLOAD_MANIFEST before performing an incremental BASE_BACKUP")));
-
-	/*
-	 * If the target is specifically 'client' then set up to stream the backup
-	 * to the client; otherwise, it's being sent someplace else and should not
-	 * be sent to the client. BaseBackupGetSink has the job of setting up a
-	 * sink to send the backup data wherever it needs to go.
-	 */
-	sink = bbsink_copystream_new(opt.send_to_client);
-	if (opt.target_handle != NULL)
-		sink = BaseBackupGetSink(opt.target_handle, sink);
-
-	/* Set up network throttling, if client requested it */
-	if (opt.maxrate > 0)
-		sink = bbsink_throttle_new(sink, opt.maxrate);
-
-	/* Set up server-side compression, if client requested it */
-	if (opt.compression == PG_COMPRESSION_GZIP)
-		sink = bbsink_gzip_new(sink, &opt.compression_specification);
-	else if (opt.compression == PG_COMPRESSION_LZ4)
-		sink = bbsink_lz4_new(sink, &opt.compression_specification);
-	else if (opt.compression == PG_COMPRESSION_ZSTD)
-		sink = bbsink_zstd_new(sink, &opt.compression_specification);
-
-	/* Set up progress reporting. */
-	sink = bbsink_progress_new(sink, opt.progress, opt.incremental);
-
-	/*
-	 * Perform the base backup, but make sure we clean up the bbsink even if
-	 * an error occurs.
-	 */
 	PG_TRY();
 	{
-		perform_base_backup(&opt, sink, ib);
+		if (vctx.provider != NULL)
+		{
+			if (vctx.provider->begin_backup != NULL)
+			{
+				provider_ctx = vctx.provider->begin_backup();
+				vctx.provider_ctx = provider_ctx;
+			}
+			begin_completed = true;
+		}
+
+		WalSndSetState(WALSNDSTATE_BACKUP);
+
+		if (update_process_title)
+		{
+			char		activitymsg[50];
+
+			snprintf(activitymsg, sizeof(activitymsg), "sending backup \"%s\"",
+					 opt.label);
+			set_ps_display(activitymsg);
+		}
+
+		/*
+		 * If we're asked to perform an incremental backup and the user has
+		 * not supplied a manifest, that's an ERROR.
+		 *
+		 * If we're asked to perform a full backup and the user did supply a
+		 * manifest, just ignore it.
+		 */
+		if (!opt.incremental)
+			ib = NULL;
+		else if (ib == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("must UPLOAD_MANIFEST before performing an incremental BASE_BACKUP")));
+
+		/*
+		 * If the target is specifically 'client' then set up to stream the
+		 * backup to the client; otherwise, it's being sent someplace else and
+		 * should not be sent to the client. BaseBackupGetSink has the job of
+		 * setting up a sink to send the backup data wherever it needs to go.
+		 */
+		sink = bbsink_copystream_new(opt.send_to_client);
+		if (opt.target_handle != NULL)
+			sink = BaseBackupGetSink(opt.target_handle, sink);
+
+		/* Set up network throttling, if client requested it */
+		if (opt.maxrate > 0)
+			sink = bbsink_throttle_new(sink, opt.maxrate);
+
+		/* Set up server-side compression, if client requested it */
+		if (opt.compression == PG_COMPRESSION_GZIP)
+			sink = bbsink_gzip_new(sink, &opt.compression_specification);
+		else if (opt.compression == PG_COMPRESSION_LZ4)
+			sink = bbsink_lz4_new(sink, &opt.compression_specification);
+		else if (opt.compression == PG_COMPRESSION_ZSTD)
+			sink = bbsink_zstd_new(sink, &opt.compression_specification);
+
+		/* Set up progress reporting. */
+		sink = bbsink_progress_new(sink, opt.progress, opt.incremental);
+
+		perform_base_backup(&opt, sink, ib, &vctx);
 	}
 	PG_FINALLY();
 	{
-		bbsink_cleanup(sink);
+		if (begin_completed && vctx.provider != NULL &&
+			vctx.provider->end_backup != NULL)
+			vctx.provider->end_backup(provider_ctx);
+		if (sink != NULL)
+			bbsink_cleanup(sink);
 	}
 	PG_END_TRY();
 }
@@ -1147,7 +1257,8 @@ sendFileWithContent(bbsink *sink, const char *filename, const char *content,
  */
 static int64
 sendTablespace(bbsink *sink, char *path, Oid spcoid, bool sizeonly,
-			   backup_manifest_info *manifest, IncrementalBackupInfo *ib)
+			   backup_manifest_info *manifest, IncrementalBackupInfo *ib,
+			   const BaseBackupVerifyContext *vctx)
 {
 	int64		size;
 	char		pathbuf[MAXPGPATH];
@@ -1181,7 +1292,7 @@ sendTablespace(bbsink *sink, char *path, Oid spcoid, bool sizeonly,
 
 	/* Send all the files in the tablespace version directory */
 	size += sendDir(sink, pathbuf, strlen(path), sizeonly, NIL, true, manifest,
-					spcoid, ib);
+					spcoid, ib, vctx);
 
 	return size;
 }
@@ -1202,7 +1313,8 @@ sendTablespace(bbsink *sink, char *path, Oid spcoid, bool sizeonly,
 static int64
 sendDir(bbsink *sink, const char *path, int basepathlen, bool sizeonly,
 		List *tablespaces, bool sendtblspclinks, backup_manifest_info *manifest,
-		Oid spcoid, IncrementalBackupInfo *ib)
+		Oid spcoid, IncrementalBackupInfo *ib,
+		const BaseBackupVerifyContext *vctx)
 {
 	DIR		   *dir;
 	struct dirent *de;
@@ -1484,7 +1596,7 @@ sendDir(bbsink *sink, const char *path, int basepathlen, bool sizeonly,
 
 			if (!skip_this_dir)
 				size += sendDir(sink, pathbuf, basepathlen, sizeonly, tablespaces,
-								sendtblspclinks, manifest, spcoid, ib);
+								sendtblspclinks, manifest, spcoid, ib, vctx);
 		}
 		else if (S_ISREG(statbuf.st_mode))
 		{
@@ -1538,10 +1650,10 @@ sendDir(bbsink *sink, const char *path, int basepathlen, bool sizeonly,
 			if (!sizeonly)
 				sent = sendFile(sink, pathbuf, tarfilename, &statbuf,
 								true, dboid, spcoid,
-								relfilenumber, segno, manifest,
+								relfilenumber, relForkNum, segno, manifest,
 								num_blocks_required,
 								method == BACK_UP_FILE_INCREMENTALLY ? relative_block_numbers : NULL,
-								truncation_block_length);
+								truncation_block_length, vctx);
 
 			if (sent || sizeonly)
 			{
@@ -1590,23 +1702,18 @@ sendDir(bbsink *sink, const char *path, int basepathlen, bool sizeonly,
 static bool
 sendFile(bbsink *sink, const char *readfilename, const char *tarfilename,
 		 const struct stat *statbuf, bool missing_ok, Oid dboid, Oid spcoid,
-		 RelFileNumber relfilenumber, unsigned segno,
+		 RelFileNumber relfilenumber, ForkNumber forknum, unsigned segno,
 		 backup_manifest_info *manifest, unsigned num_incremental_blocks,
-		 BlockNumber *incremental_blocks, unsigned truncation_block_length)
+		 BlockNumber *incremental_blocks, unsigned truncation_block_length,
+		 const BaseBackupVerifyContext *vctx)
 {
 	int			fd;
-	BlockNumber blkno = 0;
-	int			checksum_failures = 0;
-	off_t		cnt;
-	pgoff_t		bytes_done = 0;
-	bool		verify_checksum = false;
-	pg_checksum_context checksum_ctx;
-	int			ibindex = 0;
 	struct stat filestat;
-
-	if (pg_checksum_init(&checksum_ctx, manifest->checksum_type) < 0)
-		elog(ERROR, "could not initialize checksum of file \"%s\"",
-			 readfilename);
+	bool		is_relation = RelFileNumberIsValid(relfilenumber);
+	bool		verify_checksum = (vctx != NULL && vctx->verify_checksums && is_relation);
+	backup_page_decode_cb decode_fn = NULL;
+	void	   *volatile file_ctx = NULL;
+	volatile bool sent = true;
 
 	fd = OpenTransientFile(readfilename, O_RDONLY | PG_BINARY);
 	if (fd < 0)
@@ -1621,30 +1728,106 @@ sendFile(bbsink *sink, const char *readfilename, const char *tarfilename,
 	/*
 	 * Non-relation files may be replaced by a rename(), making irrelevant the
 	 * caller's stat data.  Reuse fstat() on the opened file.
+	 *
+	 * For relation files (including incremental files whose statbuf->st_size
+	 * carries the incremental archive size), verify file identity in a
+	 * separate struct stat without overwriting filestat.
 	 */
 	filestat = *statbuf;
 
-	if (!RelFileNumberIsValid(relfilenumber) && fstat(fd, &filestat) != 0)
+	if (is_relation)
+	{
+		struct stat fd_stat;
+
+		if (fstat(fd, &fd_stat) != 0)
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not stat file \"%s\": %m", readfilename)));
+		if (!S_ISREG(fd_stat.st_mode))
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("file \"%s\" is no longer a regular file",
+							readfilename)));
+		if (fd_stat.st_dev != statbuf->st_dev ||
+			fd_stat.st_ino != statbuf->st_ino)
+		{
+			CloseTransientFile(fd);
+			if (missing_ok)
+				return false;
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("file \"%s\" was replaced while opening for backup",
+							readfilename)));
+		}
+	}
+	else if (fstat(fd, &filestat) != 0)
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not stat file \"%s\": %m", readfilename)));
 
-	_tarWriteHeader(sink, tarfilename, NULL, &filestat, false);
+	PG_TRY();
+	{
+		if (verify_checksum && vctx->provider != NULL &&
+			OidIsValid(dboid) && forknum != InvalidForkNumber)
+		{
+			RelFileLocator rloc;
+			void	   *prepared_ctx = NULL;
+
+			rloc.spcOid = OidIsValid(spcoid) ? spcoid : DEFAULTTABLESPACE_OID;
+			rloc.dbOid = dboid;
+			rloc.relNumber = relfilenumber;
+			vctx->provider->prepare_file(vctx->provider_ctx, &rloc, forknum,
+										 &decode_fn, &prepared_ctx);
+			file_ctx = prepared_ctx;
+		}
+
+		sent = sendFile_internal(sink, readfilename, tarfilename, fd,
+								 &filestat, dboid, spcoid, relfilenumber,
+								 forknum, segno, manifest,
+								 num_incremental_blocks, incremental_blocks,
+								 truncation_block_length, verify_checksum,
+								 decode_fn, file_ctx);
+	}
+	PG_FINALLY();
+	{
+		if (vctx != NULL && vctx->provider != NULL &&
+			vctx->provider->release_file != NULL && file_ctx != NULL)
+			vctx->provider->release_file(vctx->provider_ctx, file_ctx);
+	}
+	PG_END_TRY();
+
+	return sent;
+}
+
+static bool
+sendFile_internal(bbsink *sink, const char *readfilename,
+				  const char *tarfilename, int fd, struct stat *filestat,
+				  Oid dboid, Oid spcoid, RelFileNumber relfilenumber,
+				  ForkNumber forknum, unsigned segno,
+				  backup_manifest_info *manifest,
+				  unsigned num_incremental_blocks,
+				  BlockNumber *incremental_blocks,
+				  unsigned truncation_block_length, bool verify_checksum,
+				  backup_page_decode_cb decode_fn, void *file_ctx)
+{
+	BlockNumber blkno = 0;
+	int			checksum_failures = 0;
+	off_t		cnt;
+	pgoff_t		bytes_done = 0;
+	pg_checksum_context checksum_ctx;
+	int			ibindex = 0;
+
+	if (pg_checksum_init(&checksum_ctx, manifest->checksum_type) < 0)
+		elog(ERROR, "could not initialize checksum of file \"%s\"",
+			 readfilename);
+
+	_tarWriteHeader(sink, tarfilename, NULL, filestat, false);
 
 	/*
 	 * Checksums are verified in multiples of BLCKSZ, so the buffer length
 	 * should be a multiple of the block size as well.
 	 */
 	Assert((sink->bbs_buffer_length % BLCKSZ) == 0);
-
-	/*
-	 * If we weren't told not to verify checksums, and if checksums are
-	 * enabled for this cluster, and if this is a relation file, then verify
-	 * the checksum.
-	 */
-	if (!noverify_checksums && DataChecksumsEnabled() &&
-		RelFileNumberIsValid(relfilenumber))
-		verify_checksum = true;
 
 	/*
 	 * If we're sending an incremental file, write the file header.
@@ -1716,13 +1899,13 @@ sendFile(bbsink *sink, const char *readfilename, const char *tarfilename,
 		 */
 		if (incremental_blocks == NULL)
 		{
-			size_t		remaining = filestat.st_size - bytes_done;
+			size_t		remaining = filestat->st_size - bytes_done;
 
 			/*
 			 * If we've read the required number of bytes, then it's time to
 			 * stop.
 			 */
-			if (bytes_done >= filestat.st_size)
+			if (bytes_done >= filestat->st_size)
 				break;
 
 			/*
@@ -1731,8 +1914,10 @@ sendFile(bbsink *sink, const char *readfilename, const char *tarfilename,
 			 */
 			cnt = read_file_data_into_buffer(sink, readfilename, fd,
 											 bytes_done, remaining,
+											 forknum,
 											 blkno + segno * RELSEG_SIZE,
 											 verify_checksum,
+											 decode_fn, file_ctx,
 											 &checksum_failures);
 		}
 		else
@@ -1753,8 +1938,10 @@ sendFile(bbsink *sink, const char *readfilename, const char *tarfilename,
 			cnt = read_file_data_into_buffer(sink, readfilename, fd,
 											 relative_blkno * BLCKSZ,
 											 BLCKSZ,
+											 forknum,
 											 relative_blkno + segno * RELSEG_SIZE,
 											 verify_checksum,
+											 decode_fn, file_ctx,
 											 &checksum_failures);
 
 			/*
@@ -1815,9 +2002,9 @@ sendFile(bbsink *sink, const char *readfilename, const char *tarfilename,
 	}
 
 	/* If the file was truncated while we were sending it, pad it with zeros */
-	while (bytes_done < filestat.st_size)
+	while (bytes_done < filestat->st_size)
 	{
-		size_t		remaining = filestat.st_size - bytes_done;
+		size_t		remaining = filestat->st_size - bytes_done;
 		size_t		nbytes = Min(sink->bbs_buffer_length, remaining);
 
 		MemSet(sink->bbs_buffer, 0, nbytes);
@@ -1852,10 +2039,37 @@ sendFile(bbsink *sink, const char *readfilename, const char *tarfilename,
 
 	total_checksum_failures += checksum_failures;
 
-	AddFileToBackupManifest(manifest, spcoid, tarfilename, filestat.st_size,
-							(pg_time_t) filestat.st_mtime, &checksum_ctx);
+	AddFileToBackupManifest(manifest, spcoid, tarfilename, filestat->st_size,
+							(pg_time_t) filestat->st_mtime, &checksum_ctx);
 
 	return true;
+}
+
+/*
+ * Decode a single BLCKSZ page copy into scratch (when a decoder callback is
+ * active) without touching sink->bbs_buffer, then validate its checksum.
+ */
+static BaseBackupPageVerifyStatus
+verify_backup_page(const char *page, PGAlignedBlock *scratch,
+				   ForkNumber forknum, BlockNumber blkno,
+				   XLogRecPtr start_lsn, backup_page_decode_cb decode_fn,
+				   void *file_ctx, uint16 *expected_checksum,
+				   uint16 *stored_checksum)
+{
+	const char *check_page;
+
+	if (decode_fn != NULL)
+	{
+		memcpy(scratch->data, page, BLCKSZ);
+		decode_fn(file_ctx, forknum, blkno, scratch->data);
+		check_page = scratch->data;
+	}
+	else
+		check_page = page;
+
+	*stored_checksum = ((const PageHeaderData *) check_page)->pd_checksum;
+	return verify_page_checksum((Page) unconstify(char *, check_page),
+								start_lsn, blkno, expected_checksum);
 }
 
 /*
@@ -1877,12 +2091,14 @@ sendFile(bbsink *sink, const char *readfilename, const char *tarfilename,
  */
 static off_t
 read_file_data_into_buffer(bbsink *sink, const char *readfilename, int fd,
-						   off_t offset, size_t length, BlockNumber blkno,
-						   bool verify_checksum, int *checksum_failures)
+						   off_t offset, size_t length, ForkNumber forknum,
+						   BlockNumber blkno, bool verify_checksum,
+						   backup_page_decode_cb decode_fn, void *file_ctx,
+						   int *checksum_failures)
 {
+	volatile off_t out_cnt;
 	off_t		cnt;
-	int			i;
-	char	   *page;
+	PGAlignedBlock scratch;
 
 	/* Try to read some more data. */
 	cnt = basebackup_read_file(fd, sink->bbs_buffer,
@@ -1893,72 +2109,89 @@ read_file_data_into_buffer(bbsink *sink, const char *readfilename, int fd,
 	if (!verify_checksum || (cnt % BLCKSZ) != 0)
 		return cnt;
 
-	/* Verify checksum for each block. */
-	for (i = 0; i < cnt / BLCKSZ; i++)
+	out_cnt = cnt;
+
+	PG_TRY();
 	{
-		int			reread_cnt;
-		uint16		expected_checksum;
+		int			i;
 
-		page = sink->bbs_buffer + BLCKSZ * i;
-
-		/* If the page is OK, go on to the next one. */
-		if (verify_page_checksum(page, sink->bbs_state->startptr, blkno + i,
-								 &expected_checksum))
-			continue;
-
-		/*
-		 * Retry the block on the first failure.  It's possible that we read
-		 * the first 4K page of the block just before postgres updated the
-		 * entire block so it ends up looking torn to us. If, before we retry
-		 * the read, the concurrent write of the block finishes, the page LSN
-		 * will be updated and we'll realize that we should ignore this block.
-		 *
-		 * There's no guarantee that this will actually happen, though: the
-		 * torn write could take an arbitrarily long time to complete.
-		 * Retrying multiple times wouldn't fix this problem, either, though
-		 * it would reduce the chances of it happening in practice. The only
-		 * real fix here seems to be to have some kind of interlock that
-		 * allows us to wait until we can be certain that no write to the
-		 * block is in progress. Since we don't have any such thing right now,
-		 * we just do this and hope for the best.
-		 */
-		reread_cnt =
-			basebackup_read_file(fd, sink->bbs_buffer + BLCKSZ * i,
-								 BLCKSZ, offset + BLCKSZ * i,
-								 readfilename, false);
-		if (reread_cnt == 0)
+		/* Verify checksum for each block. */
+		for (i = 0; i < cnt / BLCKSZ; i++)
 		{
+			int			reread_cnt;
+			uint16		expected_checksum = 0;
+			uint16		stored_checksum = 0;
+			char	   *page = sink->bbs_buffer + BLCKSZ * i;
+			BaseBackupPageVerifyStatus status;
+
+			status = verify_backup_page(page, &scratch, forknum, blkno + i,
+										sink->bbs_state->startptr, decode_fn,
+										file_ctx, &expected_checksum,
+										&stored_checksum);
+			if (status == BB_PAGE_OK)
+				continue;
+
 			/*
-			 * If we hit end-of-file, a concurrent truncation must have
-			 * occurred, so reduce cnt to reflect only the blocks already
-			 * processed and break out of this loop.
+			 * Retry the block on the first failure.  It's possible that we
+			 * read the first 4K page of the block just before postgres updated
+			 * the entire block so it ends up looking torn to us. If, before
+			 * we retry the read, the concurrent write of the block finishes,
+			 * the page LSN will be updated and we'll realize that we should
+			 * ignore this block.
 			 */
-			cnt = BLCKSZ * i;
-			break;
+			reread_cnt =
+				basebackup_read_file(fd, sink->bbs_buffer + BLCKSZ * i,
+									 BLCKSZ, offset + BLCKSZ * i,
+									 readfilename, false);
+			if (reread_cnt == 0)
+			{
+				/*
+				 * If we hit end-of-file, a concurrent truncation must have
+				 * occurred, so reduce cnt to reflect only the blocks already
+				 * processed and break out of this loop.
+				 */
+				out_cnt = BLCKSZ * i;
+				break;
+			}
+
+			status = verify_backup_page(page, &scratch, forknum, blkno + i,
+										sink->bbs_state->startptr, decode_fn,
+										file_ctx, &expected_checksum,
+										&stored_checksum);
+			if (status == BB_PAGE_OK)
+				continue;
+
+			/* Handle checksum / PageIsNew corruption failure. */
+			(*checksum_failures)++;
+			if (*checksum_failures <= 5)
+			{
+				if (status == BB_PAGE_NEW_NONZERO)
+					ereport(WARNING,
+							(errmsg("page verification failed in file \"%s\", block %u: page is marked as new but is not all zeroes",
+									readfilename, blkno + i)));
+				else
+					ereport(WARNING,
+							(errmsg("checksum verification failed in "
+									"file \"%s\", block %u: calculated "
+									"%X but expected %X",
+									readfilename, blkno + i, expected_checksum,
+									stored_checksum)));
+			}
+			if (*checksum_failures == 5)
+				ereport(WARNING,
+						(errmsg("further checksum verification "
+								"failures in file \"%s\" will not "
+								"be reported", readfilename)));
 		}
-
-		/* If the page now looks OK, go on to the next one. */
-		if (verify_page_checksum(page, sink->bbs_state->startptr, blkno + i,
-								 &expected_checksum))
-			continue;
-
-		/* Handle checksum failure. */
-		(*checksum_failures)++;
-		if (*checksum_failures <= 5)
-			ereport(WARNING,
-					(errmsg("checksum verification failed in "
-							"file \"%s\", block %u: calculated "
-							"%X but expected %X",
-							readfilename, blkno + i, expected_checksum,
-							((PageHeader) page)->pd_checksum)));
-		if (*checksum_failures == 5)
-			ereport(WARNING,
-					(errmsg("further checksum verification "
-							"failures in file \"%s\" will not "
-							"be reported", readfilename)));
 	}
+	PG_FINALLY();
+	{
+		if (decode_fn != NULL)
+			explicit_bzero(scratch.data, BLCKSZ);
+	}
+	PG_END_TRY();
 
-	return cnt;
+	return out_cnt;
 }
 
 /*
@@ -2019,7 +2252,7 @@ push_to_sink(bbsink *sink, pg_checksum_context *checksum_ctx,
  * and false if verification fails. When return false, it also sets
  * *expected_checksum to the computed value.
  */
-static bool
+static BaseBackupPageVerifyStatus
 verify_page_checksum(Page page, XLogRecPtr start_lsn, BlockNumber blkno,
 					 uint16 *expected_checksum)
 {
@@ -2027,14 +2260,27 @@ verify_page_checksum(Page page, XLogRecPtr start_lsn, BlockNumber blkno,
 	uint16		checksum;
 
 	/*
+	 * A page marked as new has no checksum yet, so accept it only when the
+	 * entire page is zeroed; non-zero pages marked as new must be diagnosed
+	 * separately without invoking pg_checksum_page() (which asserts
+	 * !PageIsNew).
+	 */
+	if (PageIsNew(page))
+	{
+		if (pg_memory_is_all_zeros(page, BLCKSZ))
+			return BB_PAGE_OK;
+		*expected_checksum = 0;
+		return BB_PAGE_NEW_NONZERO;
+	}
+
+	/*
 	 * Only check pages which have not been modified since the start of the
 	 * base backup. Otherwise, they might have been written only halfway and
 	 * the checksum would not be valid.  However, replaying WAL would
-	 * reinstate the correct page in this case. We also skip completely new
-	 * pages, since they don't have a checksum yet.
+	 * reinstate the correct page in this case.
 	 */
-	if (PageIsNew(page) || PageGetLSN(page) >= start_lsn)
-		return true;
+	if (PageGetLSN(page) >= start_lsn)
+		return BB_PAGE_OK;
 
 	/* Perform the actual checksum calculation. */
 	checksum = pg_checksum_page(page, blkno);
@@ -2042,9 +2288,9 @@ verify_page_checksum(Page page, XLogRecPtr start_lsn, BlockNumber blkno,
 	/* See whether it matches the value from the page. */
 	phdr = (PageHeader) page;
 	if (phdr->pd_checksum == checksum)
-		return true;
+		return BB_PAGE_OK;
 	*expected_checksum = checksum;
-	return false;
+	return BB_PAGE_CHECKSUM_MISMATCH;
 }
 
 static int64

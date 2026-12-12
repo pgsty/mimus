@@ -167,6 +167,26 @@ checksum_file(const char *src, pg_checksum_context *checksum_ctx)
 	close(src_fd);
 }
 
+/* Compare fixed-size digests so memory use does not depend on relation count. */
+bool
+same_file_contents(const char *left, const char *right)
+{
+	const char *paths[2] = {left, right};
+	uint8		digests[2][PG_SHA256_DIGEST_LENGTH];
+
+	for (int i = 0; i < 2; i++)
+	{
+		pg_checksum_context ctx;
+
+		if (pg_checksum_init(&ctx, CHECKSUM_TYPE_SHA256) < 0)
+			pg_fatal("could not initialize SHA-256");
+		checksum_file(paths[i], &ctx);
+		if (pg_checksum_final(&ctx, digests[i]) != PG_SHA256_DIGEST_LENGTH)
+			pg_fatal("could not finalize checksum for file \"%s\"", paths[i]);
+	}
+	return memcmp(digests[0], digests[1], PG_SHA256_DIGEST_LENGTH) == 0;
+}
+
 /*
  * Copy a file block by block, and optionally compute a checksum as we go.
  */

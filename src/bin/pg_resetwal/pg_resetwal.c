@@ -21,6 +21,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * src/bin/pg_resetwal/pg_resetwal.c
  *
@@ -52,6 +54,7 @@
 #include "common/fe_memutils.h"
 #include "common/file_perm.h"
 #include "common/logging.h"
+#include "fe_utils/mimus.h"
 #include "common/restricted_token.h"
 #include "common/string.h"
 #include "fe_utils/option_utils.h"
@@ -407,6 +410,8 @@ main(int argc, char *argv[])
 
 	umask(pg_mode_mask);
 
+	mimus_tde_guard(argv[0], DataDir, !noupdate,
+					_("Use pg_tde_resetwal for this cluster."));
 	if (chdir(DataDir) < 0)
 		pg_fatal("could not change directory to \"%s\": %m",
 				 DataDir);

@@ -27,6 +27,7 @@ typedef enum CopyMethod
 	COPY_METHOD_LINK,
 } CopyMethod;
 
+extern bool same_file_contents(const char *left, const char *right);
 extern void copy_file(const char *src, const char *dst,
 					  pg_checksum_context *checksum_ctx,
 					  CopyMethod copy_method, bool dry_run);

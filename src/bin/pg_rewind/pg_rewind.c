@@ -4,10 +4,13 @@
  *	  Synchronizes a PostgreSQL data directory to a new timeline
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *-------------------------------------------------------------------------
  */
 #include "postgres_fe.h"
+#include "fe_utils/mimus.h"
 
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -75,6 +78,7 @@ bool		showprogress = false;
 bool		dry_run = false;
 bool		do_sync = true;
 static bool restore_wal = false;
+bool		target_requires_tde = false;
 DataDirSyncMethod sync_method = DATA_DIR_SYNC_METHOD_FSYNC;
 
 /* Target history */
@@ -296,6 +300,11 @@ main(int argc, char **argv)
 
 	umask(pg_mode_mask);
 
+	target_requires_tde = mimus_tde_guard(argv[0], datadir_target, !dry_run,
+					_("Use a new physical base backup for this cluster."));
+	if (datadir_source)
+		mimus_tde_guard(argv[0], datadir_source, !dry_run,
+						_("Use a new physical base backup from this cluster."));
 	getRestoreCommand(argv[0]);
 
 	atexit(disconnect_atexit);

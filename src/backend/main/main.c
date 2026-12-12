@@ -11,6 +11,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *
  * IDENTIFICATION
@@ -37,6 +39,7 @@
 #include "tcop/tcopprot.h"
 #include "utils/help_config.h"
 #include "utils/memutils.h"
+#include "utils/mimus.h"
 #include "utils/pg_locale.h"
 #include "utils/ps_status.h"
 
@@ -181,6 +184,14 @@ main(int argc, char *argv[])
 		 * reduces the risk that we might misinterpret some other mode's -C
 		 * switch as being the postmaster/postgres one.
 		 */
+		/* Offline frontends need only the physical auto.conf, even in a
+		 * backup without postgresql.conf. Parse it before preload or redo. */
+		if (argc == 3 && strcmp(argv[1], "--describe-mimus-features") == 0)
+		{
+			SetDataDir(argv[2]);
+			puts(show_mimus_required_features());
+			return 0;
+		}
 		if (strcmp(argv[1], "--describe-config") == 0)
 			do_check_root = false;
 		else if (argc > 2 && strcmp(argv[1], "-C") == 0)

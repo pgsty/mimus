@@ -6,6 +6,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * IDENTIFICATION
  *    src/backend/storage/aio/aio_callback.c
@@ -27,8 +29,8 @@ static const PgAioHandleCallbacks aio_invalid_cb = {0};
 
 typedef struct PgAioHandleCallbacksEntry
 {
-	const PgAioHandleCallbacks *const cb;
-	const char *const name;
+	const PgAioHandleCallbacks *cb;
+	const char *name;
 } PgAioHandleCallbacksEntry;
 
 /*
@@ -36,7 +38,7 @@ typedef struct PgAioHandleCallbacksEntry
  * handle.  See PgAioHandleCallbackID's definition for an explanation for why
  * callbacks are not identified by a pointer.
  */
-static const PgAioHandleCallbacksEntry aio_handle_cbs[] = {
+static PgAioHandleCallbacksEntry aio_handle_cbs[PGAIO_HCB_MAX + 1] = {
 #define CALLBACK_ENTRY(id, callback)  [id] = {.cb = &callback, .name = #callback}
 	CALLBACK_ENTRY(PGAIO_HCB_INVALID, aio_invalid_cb),
 
@@ -48,7 +50,29 @@ static const PgAioHandleCallbacksEntry aio_handle_cbs[] = {
 #undef CALLBACK_ENTRY
 };
 
+static PgAioHandleCallbackID aio_handle_max_cb_id = PGAIO_HCB_LOCAL_BUFFER_READV;
 
+PgAioHandleCallbackID
+pgaio_io_register_callback_entry(const PgAioHandleCallbacks *callback, const char *name)
+{
+	PgAioHandleCallbackID cb_id;
+
+	/* All processes that can complete an I/O must agree on its callback ID. */
+	if (!process_shared_preload_libraries_in_progress)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("AIO callbacks must be registered during shared preload")));
+	if (aio_handle_max_cb_id >= PGAIO_HCB_MAX)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("no more AIO callback IDs are available")));
+
+	cb_id = ++aio_handle_max_cb_id;
+	aio_handle_cbs[cb_id].cb = callback;
+	aio_handle_cbs[cb_id].name = name;
+
+	return cb_id;
+}
 
 /* --------------------------------------------------------------------------------
  * Public callback related functions operating on IO Handles
@@ -86,13 +110,13 @@ void
 pgaio_io_register_callbacks(PgAioHandle *ioh, PgAioHandleCallbackID cb_id,
 							uint8 cb_data)
 {
-	const PgAioHandleCallbacksEntry *ce = &aio_handle_cbs[cb_id];
+	const PgAioHandleCallbacksEntry *ce;
 
-	Assert(cb_id <= PGAIO_HCB_MAX);
-	if (cb_id >= lengthof(aio_handle_cbs))
-		elog(ERROR, "callback %d is out of range", cb_id);
-	if (aio_handle_cbs[cb_id].cb->complete_shared == NULL &&
-		aio_handle_cbs[cb_id].cb->complete_local == NULL)
+	if ((unsigned int) cb_id > (unsigned int) aio_handle_max_cb_id)
+		elog(ERROR, "AIO callback ID %d is not registered", cb_id);
+	ce = &aio_handle_cbs[cb_id];
+	if (ce->cb->complete_shared == NULL &&
+		ce->cb->complete_local == NULL)
 		elog(ERROR, "callback %d does not have a completion callback", cb_id);
 	if (ioh->num_callbacks >= PGAIO_HANDLE_MAX_CALLBACKS)
 		elog(PANIC, "too many callbacks, the max is %d",

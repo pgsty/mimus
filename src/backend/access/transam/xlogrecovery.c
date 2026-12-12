@@ -38,6 +38,7 @@
 #include "access/xlogprefetcher.h"
 #include "access/xlogreader.h"
 #include "access/xlogrecovery.h"
+#include "access/xlog_smgr.h"
 #include "access/xlogutils.h"
 #include "access/xlogwait.h"
 #include "backup/basebackup.h"
@@ -63,6 +64,7 @@
 #include "utils/fmgrprotos.h"
 #include "utils/guc_hooks.h"
 #include "utils/pgstat_internal.h"
+#include "utils/mimus.h"
 #include "utils/pg_lsn.h"
 #include "utils/ps_status.h"
 #include "utils/pg_rusage.h"
@@ -1893,6 +1895,16 @@ ApplyWalRecord(XLogReaderState *xlogreader, XLogRecord *record, TimeLineID *repl
 {
 	ErrorContextCallback errcallback;
 	bool		switchedTLI = false;
+	static bool tde_marker_durable = false;
+
+	/* The first TDE record may arrive after the standby was cloned. Mark
+	 * the directory durably before redo can create keys or encrypted pages. */
+	if (record->xl_rmid == MIMUS_TDE_RMGR_ID && !tde_marker_durable)
+	{
+		MimusCheckFeatures(MIMUS_TDE, true);
+		MimusRequireFeatures(MIMUS_TDE, false);
+		tde_marker_durable = true;
+	}
 
 	/* Setup error traceback support for ereport() */
 	errcallback.callback = rm_redo_error_callback;
@@ -3397,7 +3409,8 @@ retry:
 	io_start = pgstat_prepare_io_time(track_wal_io_timing);
 
 	pgstat_report_wait_start(WAIT_EVENT_WAL_READ);
-	r = pg_pread(readFile, readBuf, XLOG_BLCKSZ, (pgoff_t) readOff);
+	r = xlog_smgr->seg_read(readFile, readBuf, XLOG_BLCKSZ, (pgoff_t) readOff,
+							curFileTLI, readSegNo, wal_segment_size);
 	if (r != XLOG_BLCKSZ)
 	{
 		char		fname[MAXFNAMELEN];

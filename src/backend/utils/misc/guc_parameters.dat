@@ -2224,6 +2224,13 @@
   show_hook => 'show_mimus_required_features',
 },
 
+{ name => 'mimus_wal_requires_tde', type => 'bool', context => 'PGC_INTERNAL', group => 'PRESET_OPTIONS',
+  short_desc => 'Shows whether streamed WAL may require TDE-aware handling.',
+  flags => 'GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE',
+  variable => 'mimus_wal_requires_tde', boot_val => 'false',
+  show_hook => 'show_mimus_wal_requires_tde',
+},
+
 { name => 'min_dynamic_shared_memory', type => 'int', context => 'PGC_POSTMASTER', group => 'RESOURCES_MEM',
   short_desc => 'Amount of dynamic shared memory reserved at startup.',
   flags => 'GUC_UNIT_MB',

@@ -5,6 +5,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * src/bin/pg_verifybackup/pg_verifybackup.c
  *
@@ -21,6 +23,7 @@
 
 #include "access/xlog_internal.h"
 #include "common/logging.h"
+#include "fe_utils/mimus.h"
 #include "common/parse_manifest.h"
 #include "fe_utils/simple_list.h"
 #include "getopt_long.h"
@@ -286,6 +289,8 @@ main(int argc, char **argv)
 						 "pg_waldump", full_path, "pg_verifybackup");
 		}
 	}
+
+	mimus_tde_guard(argv[0], context.backup_directory, false, NULL);
 
 	/* By default, look for the manifest in the backup directory. */
 	if (manifest_path == NULL)
