@@ -305,9 +305,12 @@ main(int argc, char **argv)
 	target_requires_tde = mimus_tde_required(argv[0], datadir_target);
 	if (target_requires_tde)
 		mimus_exec_tde("pg_tde_rewind", argc, argv, NULL);
-	if (datadir_source)
-		mimus_tde_guard(argv[0], datadir_source, !dry_run,
-						_("Use a new physical base backup from this cluster."));
+	if (datadir_source && mimus_tde_required(argv[0], datadir_source))
+	{
+		pg_log_error("cannot rewind from a source with TDE metadata into an ordinary target");
+		pg_log_error_hint("Use a new physical base backup from this cluster.");
+		exit(1);
+	}
 	getRestoreCommand(argv[0]);
 
 	atexit(disconnect_atexit);

@@ -653,6 +653,7 @@ StartLogStreamer(char *startpos, uint32 timeline, char *sysidentifier,
 	if (!param->bgconn)
 		/* Error message already written in GetConnection() */
 		exit(1);
+	CheckMimusWalStreaming(param->bgconn);
 
 	/* In post-10 cluster, pg_xlog has been renamed to pg_wal */
 	snprintf(param->xlog, sizeof(param->xlog), "%s/%s",
@@ -2816,9 +2817,22 @@ main(int argc, char **argv)
 	atexit(disconnect_atexit);
 	if (includewal == STREAM_WAL && mimus_wal_requires_tde(conn, false))
 	{
+		char	   *system_id;
+		char	  **args;
+
+		/*
+		 * The companion reconnects. Carry the identity from this connection
+		 * across exec, even when both possible sources report encrypted WAL.
+		 */
+		if (!RunIdentifySystem(conn, &system_id, NULL, NULL, NULL))
+			exit(1);
+		args = pg_malloc_array(char *, argc + 2);
+		args[0] = argv[0];
+		args[1] = psprintf("--mimus-source-system-id=%s", system_id);
+		memcpy(args + 2, argv + 1, sizeof(char *) * argc);
 		PQfinish(conn);
 		conn = NULL;
-		mimus_exec_tde("pg_tde_basebackup", argc, argv, "-E");
+		mimus_exec_tde("pg_tde_basebackup", argc + 1, args, "-E");
 	}
 
 #ifndef WIN32

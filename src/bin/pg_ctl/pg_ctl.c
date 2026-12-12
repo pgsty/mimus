@@ -661,17 +661,28 @@ wait_for_postmaster_start(pid_t pm_pid, bool do_checkpoint)
 		 */
 		{
 			bool		pm_died;
+			bool		clean_exit;
 #ifndef WIN32
 			int			exitstatus;
 
 			pm_died = (waitpid(pm_pid, &exitstatus, WNOHANG) == pm_pid);
+			clean_exit = pm_died && WIFEXITED(exitstatus) &&
+				WEXITSTATUS(exitstatus) == 0;
 #else
+			DWORD		exitstatus;
+
 			pm_died = (WaitForSingleObject(postmasterProcess, 0) == WAIT_OBJECT_0);
+			clean_exit = pm_died && GetExitCodeProcess(postmasterProcess, &exitstatus) &&
+				exitstatus == 0;
 #endif
 			if (pm_died)
 			{
-				/* See if postmaster terminated intentionally */
-				if (get_control_dbstate() == DB_SHUTDOWNED_IN_RECOVERY)
+				/*
+				 * A failed startup can leave pg_control unchanged since an
+				 * earlier shutdown in recovery.  Only trust it after a clean
+				 * exit of the postmaster we just started.
+				 */
+				if (clean_exit && get_control_dbstate() == DB_SHUTDOWNED_IN_RECOVERY)
 					return POSTMASTER_SHUTDOWN_IN_RECOVERY;
 				else
 					return POSTMASTER_FAILED;

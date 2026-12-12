@@ -190,6 +190,29 @@ like(
 	qr/FATAL: .* recovery ended before configured recovery target was reached/,
 	'recovery end before target reached is a fatal error');
 
+# A deliberate shutdown is successful. A subsequent failed startup must
+# not inherit that result from the previous pg_control state.
+my $shutdown = PostgreSQL::Test::Cluster->new('shutdown');
+$shutdown->init_from_backup(
+	$node_primary, 'my_backup',
+	has_restoring => 1,
+	standby => 0);
+$shutdown->append_conf(
+	'postgresql.conf', qq{
+hot_standby = off
+recovery_target = 'immediate'
+recovery_target_action = 'shutdown'
+});
+my @start = (
+	'pg_ctl', 'start', '-w',
+	'--pgdata' => $shutdown->data_dir,
+	'--log' => $shutdown->logfile);
+command_like(\@start, qr/server shut down because of recovery target settings/,
+	'intentional shutdown at recovery target');
+command_exit_is(
+	[ @start, '-o', '-c shared_preload_libraries=nonexistent_test_module' ],
+	1, 'failed restart after shutdown in recovery');
+
 # Invalid recovery_target_timeline tests
 my ($result, $stdout, $stderr) = $node_primary->psql('postgres',
 	"ALTER SYSTEM SET recovery_target_timeline TO 'bogus'");

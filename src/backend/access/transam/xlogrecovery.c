@@ -1895,15 +1895,28 @@ ApplyWalRecord(XLogReaderState *xlogreader, XLogRecord *record, TimeLineID *repl
 {
 	ErrorContextCallback errcallback;
 	bool		switchedTLI = false;
+	static bool tde_ready = false;
 	static bool tde_marker_durable = false;
 
-	/* The first TDE record may arrive after the standby was cloned. Mark
-	 * the directory durably before redo can create keys or encrypted pages. */
+	/*
+	 * A preload-only primary logs leftover-key cleanup even for ordinary
+	 * CREATE TABLE. Redo still needs the resource manager, but this record
+	 * cannot create a key. Existing physical dependencies were marked at
+	 * startup. Mark before replaying any other TDE record, including the
+	 * first use of encryption after a standby was cloned.
+	 */
 	if (record->xl_rmid == MIMUS_TDE_RMGR_ID && !tde_marker_durable)
 	{
-		MimusCheckFeatures(MIMUS_TDE, true);
-		MimusRequireFeatures(MIMUS_TDE, false);
-		tde_marker_durable = true;
+		if (!tde_ready)
+		{
+			MimusCheckFeatures(MIMUS_TDE, true);
+			tde_ready = true;
+		}
+		if ((record->xl_info & ~XLR_INFO_MASK) != MIMUS_TDE_DELETE_RELATION_KEY)
+		{
+			MimusRequireFeatures(MIMUS_TDE, false);
+			tde_marker_durable = true;
+		}
 	}
 
 	/* Setup error traceback support for ereport() */

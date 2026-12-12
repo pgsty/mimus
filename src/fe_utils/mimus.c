@@ -9,6 +9,7 @@
 #include "common/string.h"
 #include "fe_utils/mimus.h"
 #include "fe_utils/string_utils.h"
+#include "libpq-fe.h"
 #include "utils/mimus.h"
 
 /*
@@ -190,7 +191,11 @@ mimus_exec_tde(const char *tool, int argc, char **argv, const char *extra)
 	int			i = 0;
 
 	if (find_other_exec(argv[0], tool, banner, path) != 0)
-		pg_fatal("could not find matching %s; install the matching Mimus pg_tde package", tool);
+	{
+		pg_log_error("could not find matching %s", tool);
+		pg_log_error_hint("Install the matching Mimus pg_tde package for TDE operations.");
+		exit(1);
+	}
 	args[i++] = path;
 	if (extra)
 		args[i++] = unconstify(char *, extra);

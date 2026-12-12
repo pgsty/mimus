@@ -7,6 +7,7 @@
 #define MIMUS_FEATURE_GUC "mimus_required_features"
 #define MIMUS_TDE       (1U << 0)
 #define MIMUS_TDE_RMGR_ID 140
+#define MIMUS_TDE_DELETE_RELATION_KEY 0x50
 #define MIMUS_MYSQL     (1U << 1)
 #define MIMUS_BABELFISH (1U << 2)
 #define MIMUS_SPOCK     (1U << 3)
