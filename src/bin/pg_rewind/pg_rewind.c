@@ -300,8 +300,11 @@ main(int argc, char **argv)
 
 	umask(pg_mode_mask);
 
-	target_requires_tde = mimus_tde_guard(argv[0], datadir_target, !dry_run,
-					_("Use a new physical base backup for this cluster."));
+	/* Let the companion inspect the actual source before touching the target.
+	 * A plain target still goes through the original source-side guards. */
+	target_requires_tde = mimus_tde_required(argv[0], datadir_target);
+	if (target_requires_tde)
+		mimus_exec_tde("pg_tde_rewind", argc, argv, NULL);
 	if (datadir_source)
 		mimus_tde_guard(argv[0], datadir_source, !dry_run,
 						_("Use a new physical base backup from this cluster."));
@@ -328,6 +331,13 @@ main(int argc, char **argv)
 			pg_log_info("connected to server");
 
 		source = init_libpq_source(conn);
+		/* init_libpq_source has already secured the search path. */
+		if (mimus_rewind_source_requires_tde(conn, false))
+		{
+			PQfinish(conn);
+			conn = NULL;
+			mimus_exec_tde("pg_tde_rewind", argc, argv, NULL);
+		}
 	}
 	else
 		source = init_local_source(datadir_source);

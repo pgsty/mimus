@@ -141,24 +141,6 @@ init_libpq_conn(PGconn *conn)
 		pg_fatal("\"full_page_writes\" must be enabled in the source server");
 	pg_free(str);
 
-	/* pg_rewind already requires permission to list files on its source. A
-	 * preloaded source can activate TDE during a live rewind; constrain this
-	 * case as well. Restarting to load pg_tde breaks this connection. */
-	str = run_simple_query(conn,
-			"SELECT COALESCE('tde' = ANY (string_to_array("
-			"current_setting('mimus_required_features', true), ',')), false) "
-			"OR COALESCE(current_setting('mimus_wal_requires_tde', true) = 'on', false) "
-			"OR EXISTS (SELECT FROM pg_settings WHERE name = 'pg_tde.wal_encrypt' AND vartype = 'bool') "
-			"OR EXISTS (SELECT FROM pg_ls_dir('pg_tde', true, false) AS f(name) "
-			"WHERE name ~ '^(wal_keys|-?[0-9]+_(keys|providers))$')");
-	if (strcmp(str, "t") == 0)
-	{
-		if (!dry_run)
-			pg_fatal("cannot rewind from a live source with TDE loaded or TDE metadata; use a fresh physical base backup");
-		pg_log_warning("live source has TDE loaded or TDE metadata; actual rewind is unsupported");
-	}
-	pg_free(str);
-
 	/* Prepare a statement we'll use to fetch files */
 	res = PQprepare(conn, "fetch_chunks_stmt",
 					"SELECT path, begin,\n"

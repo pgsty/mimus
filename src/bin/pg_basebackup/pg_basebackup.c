@@ -34,6 +34,7 @@
 #include "common/file_perm.h"
 #include "common/file_utils.h"
 #include "common/logging.h"
+#include "fe_utils/mimus.h"
 #include "fe_utils/option_utils.h"
 #include "fe_utils/recovery_gen.h"
 #include "getopt_long.h"
@@ -398,6 +399,8 @@ usage(void)
 	printf(_("  %s [OPTION]...\n"), progname);
 	printf(_("\nOptions controlling the output:\n"));
 	printf(_("  -D, --pgdata=DIRECTORY receive base backup into directory\n"));
+	printf(_("  -E, --encrypt-wal[=aes_128|aes_256]\n"
+			 "                         encrypt streamed WAL (automatic when required by Mimus)\n"));
 	printf(_("  -F, --format=p|t       output format (plain (default), tar)\n"));
 	printf(_("  -i, --incremental=OLDMANIFEST\n"
 			 "                         take incremental backup\n"));
@@ -2357,6 +2360,7 @@ main(int argc, char **argv)
 		{"slot", required_argument, NULL, 'S'},
 		{"target", required_argument, NULL, 't'},
 		{"tablespace-mapping", required_argument, NULL, 'T'},
+		{"encrypt-wal", optional_argument, NULL, 'E'},
 		{"wal-method", required_argument, NULL, 'X'},
 		{"gzip", no_argument, NULL, 'z'},
 		{"compress", required_argument, NULL, 'Z'},
@@ -2384,6 +2388,7 @@ main(int argc, char **argv)
 	};
 	int			c;
 
+	bool		encrypt_wal = false;
 	int			option_index;
 	char	   *compression_algorithm = "none";
 	char	   *compression_detail = NULL;
@@ -2412,11 +2417,14 @@ main(int argc, char **argv)
 
 	atexit(cleanup_directories_atexit);
 
-	while ((c = getopt_long(argc, argv, "c:Cd:D:F:h:i:l:nNp:Pr:Rs:S:t:T:U:vwWX:zZ:",
+	while ((c = getopt_long(argc, argv, "c:Cd:D:EF:h:i:l:nNp:Pr:Rs:S:t:T:U:vwWX:zZ:",
 							long_options, &option_index)) != -1)
 	{
 		switch (c)
 		{
+			case 'E':
+				encrypt_wal = true;
+				break;
 			case 'c':
 				if (pg_strcasecmp(optarg, "fast") == 0)
 					fastcheckpoint = true;
@@ -2794,6 +2802,10 @@ main(int argc, char **argv)
 		exit(1);
 	}
 
+	/* Explicit requests go straight to the companion for option validation. */
+	if (encrypt_wal)
+		mimus_exec_tde("pg_tde_basebackup", argc, argv, NULL);
+
 	/* connection in replication mode to server */
 	conn = GetConnection();
 	if (!conn)
@@ -2802,8 +2814,12 @@ main(int argc, char **argv)
 		exit(1);
 	}
 	atexit(disconnect_atexit);
-	if (includewal == STREAM_WAL)
-		CheckMimusWalStreaming(conn);
+	if (includewal == STREAM_WAL && mimus_wal_requires_tde(conn, false))
+	{
+		PQfinish(conn);
+		conn = NULL;
+		mimus_exec_tde("pg_tde_basebackup", argc, argv, "-E");
+	}
 
 #ifndef WIN32
 
