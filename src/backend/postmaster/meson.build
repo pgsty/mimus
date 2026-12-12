@@ -1,4 +1,6 @@
 # Copyright (c) 2022-2026, PostgreSQL Global Development Group
+# Portions Copyright (c) 2026, PGSTY PTE. LTD.
+# Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
 
 backend_sources += files(
   'autovacuum.c',
@@ -12,6 +14,7 @@ backend_sources += files(
   'pgarch.c',
   'pmchild.c',
   'postmaster.c',
+  'protocol_extension.c',
   'startup.c',
   'syslogger.c',
   'walsummarizer.c',

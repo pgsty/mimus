@@ -1,3 +1,5 @@
+# Portions Copyright (c) 2026, PGSTY PTE. LTD.
+# Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
 #-------------------------------------------------------------------------
 #
 # Makefile--
@@ -24,6 +26,7 @@ OBJS = \
 	pgarch.o \
 	pmchild.o \
 	postmaster.o \
+	protocol_extension.o \
 	startup.o \
 	syslogger.o \
 	walsummarizer.o \

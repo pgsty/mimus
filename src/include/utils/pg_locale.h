@@ -5,6 +5,8 @@
  * src/include/utils/pg_locale.h
  *
  * Copyright (c) 2002-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *-----------------------------------------------------------------------
  */
@@ -174,6 +176,26 @@ struct pg_locale_struct
 #endif
 	};
 };
+
+/* Optional provider customization, run once per cached collation in every
+ * backend (including parallel, replication and maintenance workers). The
+ * callback runs in the locale cache memory context; it must not recursively
+ * request the same collation. Uninterested extensions leave it unchanged. */
+typedef enum MySQLCollationKind
+{
+	MYSQL_COLLATION_NONE,
+	MYSQL_COLLATION_GENERAL_CI,
+	MYSQL_COLLATION_BIN
+} MySQLCollationKind;
+
+typedef const char *(*mysql_collation_version_hook_type) (MySQLCollationKind kind, pg_locale_t locale);
+extern PGDLLIMPORT mysql_collation_version_hook_type mysql_collation_version_hook;
+extern const char *get_mysql_collation_version(Oid collid, pg_locale_t locale);
+extern MySQLCollationKind get_mysql_collation_kind(Oid collid);
+extern void check_mysql_collation_change(Oid collid);
+#define PG_LOCALE_CREATE_HOOK 1
+typedef void (*pg_locale_create_hook_type) (Oid collid, pg_locale_t locale);
+extern PGDLLIMPORT pg_locale_create_hook_type pg_locale_create_hook;
 
 extern void init_database_collation(void);
 extern pg_locale_t pg_database_locale(void);

@@ -3,6 +3,8 @@
  * PostgreSQL locale utilities
  *
  * Portions Copyright (c) 2002-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * src/backend/utils/adt/pg_locale.c
  *
@@ -37,7 +39,10 @@
 #endif
 
 #include "access/htup_details.h"
+#include "catalog/dependency.h"
 #include "catalog/pg_collation.h"
+#include "commands/extension.h"
+#include "utils/inval.h"
 #include "catalog/pg_database.h"
 #include "common/hashfn.h"
 #include "common/string.h"
@@ -120,6 +125,7 @@ static struct pg_locale_struct c_locale = {
 typedef struct
 {
 	Oid			collid;			/* hash key: pg_collation OID */
+	uint32		catcache_hash;	/* Computed during a transaction, used during invalidation. */
 	pg_locale_t locale;			/* locale_t struct, or 0 if not valid */
 
 	/* needed for simplehash */
@@ -1045,12 +1051,87 @@ IsoLocaleName(const char *winlocname)
 /*
  * Create a new pg_locale_t struct for the given collation oid.
  */
+pg_locale_create_hook_type pg_locale_create_hook = NULL;
+mysql_collation_version_hook_type mysql_collation_version_hook = NULL;
+
+/* Both official names must be members of pg_mysql. An independent ICU
+ * collation can legitimately have the same name, even in another schema. */
+MySQLCollationKind
+get_mysql_collation_kind(Oid collid)
+{
+	HeapTuple tuple;
+	Form_pg_collation coll;
+	MySQLCollationKind kind = MYSQL_COLLATION_NONE;
+
+	if (collid < FirstNormalObjectId)
+		return kind;
+	tuple = SearchSysCache1(COLLOID, ObjectIdGetDatum(collid));
+	if (!HeapTupleIsValid(tuple))
+		return kind;
+	coll = (Form_pg_collation) GETSTRUCT(tuple);
+	if (strcmp(NameStr(coll->collname), "utf8mb4_general_ci") == 0)
+		kind = MYSQL_COLLATION_GENERAL_CI;
+	else if (strcmp(NameStr(coll->collname), "utf8mb4_bin") == 0)
+		kind = MYSQL_COLLATION_BIN;
+	ReleaseSysCache(tuple);
+	if (kind != MYSQL_COLLATION_NONE)
+	{
+		Oid ext = get_extension_oid("pg_mysql", true);
+
+		if (!OidIsValid(ext) || getExtensionOfObject(CollationRelationId, collid) != ext)
+			kind = MYSQL_COLLATION_NONE;
+	}
+	return kind;
+}
+
+const char *
+get_mysql_collation_version(Oid collid, pg_locale_t locale)
+{
+	MySQLCollationKind kind = get_mysql_collation_kind(collid);
+	const char *version;
+
+	if (kind == MYSQL_COLLATION_NONE)
+		return NULL;
+	version = mysql_collation_version_hook ? mysql_collation_version_hook(kind, locale) : NULL;
+	if (!version)
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("pg_mysql comparison methods for collation \"%s\" are unavailable",
+							   get_collation_name(collid))));
+	return version;
+}
+
+void
+check_mysql_collation_change(Oid collid)
+{
+	if (get_mysql_collation_kind(collid) != MYSQL_COLLATION_NONE)
+		ereport(ERROR, (errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
+						errmsg("cannot change the identity of a collation managed by pg_mysql")));
+}
+
+/* Existing plans may still hold a locale pointer. Invalidate the cache
+ * reference and leave the old locale alive for the lifetime of the backend. */
+static void
+invalidate_collation_locale(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
+{
+	collation_cache_iterator it;
+	collation_cache_entry *entry;
+
+	last_collation_cache_oid = InvalidOid;
+	collation_cache_start_iterate(CollationCache, &it);
+	while ((entry = collation_cache_iterate(CollationCache, &it)) != NULL)
+	{
+		if (!hashvalue || entry->catcache_hash == hashvalue)
+			entry->locale = NULL;
+	}
+}
+
 static pg_locale_t
 create_pg_locale(Oid collid, MemoryContext context)
 {
 	HeapTuple	tp;
 	Form_pg_collation collform;
 	pg_locale_t result;
+	const char *dialect_version;
 	Datum		datum;
 	bool		isnull;
 
@@ -1070,6 +1151,16 @@ create_pg_locale(Oid collid, MemoryContext context)
 		PGLOCALE_SUPPORT_ERROR(collform->collprovider);
 
 	result->is_default = false;
+
+	if (pg_locale_create_hook)
+	{
+		MemoryContext oldcontext = MemoryContextSwitchTo(context);
+
+		pg_locale_create_hook(collid, result);
+		MemoryContextSwitchTo(oldcontext);
+	}
+
+	dialect_version = get_mysql_collation_version(collid, result);
 
 	Assert((result->collate_is_c && result->collate == NULL) ||
 		   (!result->collate_is_c && result->collate != NULL));
@@ -1091,7 +1182,8 @@ create_pg_locale(Oid collid, MemoryContext context)
 		else
 			datum = SysCacheGetAttrNotNull(COLLOID, tp, Anum_pg_collation_colllocale);
 
-		actual_versionstr = get_collation_actual_version(collform->collprovider,
+		actual_versionstr = dialect_version ? pstrdup(dialect_version) :
+			get_collation_actual_version(collform->collprovider,
 														 TextDatumGetCString(datum));
 		if (!actual_versionstr)
 		{
@@ -1105,7 +1197,12 @@ create_pg_locale(Oid collid, MemoryContext context)
 							NameStr(collform->collname))));
 		}
 
-		if (strcmp(actual_versionstr, collversionstr) != 0)
+		if (dialect_version && strcmp(actual_versionstr, collversionstr) != 0)
+			ereport(WARNING,
+					(errmsg("collation \"%s\" has pg_mysql version mismatch", NameStr(collform->collname)),
+					 errdetail("Recorded version %s, current comparator version %s.", collversionstr, actual_versionstr),
+					 errhint("Rebuild affected indexes and verify partition routing before using ALTER COLLATION ... REFRESH VERSION.")));
+		else if (strcmp(actual_versionstr, collversionstr) != 0)
 			ereport(WARNING,
 					(errmsg("collation \"%s\" has version mismatch",
 							NameStr(collform->collname)),
@@ -1222,6 +1319,7 @@ pg_newlocale_from_collation(Oid collid)
 													  ALLOCSET_DEFAULT_SIZES);
 		CollationCache = collation_cache_create(CollationCacheContext,
 												16, NULL);
+		CacheRegisterSyscacheCallback(COLLOID, invalidate_collation_locale, (Datum) 0);
 	}
 
 	cache_entry = collation_cache_insert(CollationCache, collid, &found);
@@ -1232,6 +1330,7 @@ pg_newlocale_from_collation(Oid collid)
 		 * setting things.
 		 */
 		cache_entry->locale = NULL;
+		cache_entry->catcache_hash = GetSysCacheHashValue1(COLLOID, ObjectIdGetDatum(collid));
 	}
 
 	if (cache_entry->locale == NULL)

@@ -31,6 +31,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  */
 #include "postgres.h"
 
@@ -298,6 +300,22 @@ get_row_security_policies(Query *root, RangeTblEntry *rte, int rt_index,
 								   withCheckOptions,
 								   hasSubLinks,
 								   true);
+		}
+
+		/* Conflict deletion must satisfy DELETE USING policies as well as
+		 * the INSERT WITH CHECK policies already collected above. */
+		if (commandType == CMD_INSERT && root->onConflict && root->onConflict->replace)
+		{
+			List *delete_permissive_policies;
+			List *delete_restrictive_policies;
+
+			get_policies_for_relation(rel, CMD_DELETE, user_id,
+									  &delete_permissive_policies,
+									  &delete_restrictive_policies);
+			add_with_check_options(rel, rt_index, WCO_RLS_CONFLICT_CHECK,
+								   delete_permissive_policies,
+								   delete_restrictive_policies,
+								   withCheckOptions, hasSubLinks, true);
 		}
 
 		/*

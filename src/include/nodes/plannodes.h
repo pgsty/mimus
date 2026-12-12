@@ -6,6 +6,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * src/include/nodes/plannodes.h
  *
@@ -384,6 +386,10 @@ typedef struct ModifyTable
 	List	   *mergeActionLists;
 	/* per-target-table join conditions for MERGE */
 	List	   *mergeJoinConditions;
+	/* Dialect conflict/IGNORE modifiers placed at struct tail for ABI stability */
+	bool		onConflictAll;
+	bool		onConflictReplace;
+	bool		onConflictIgnore;
 } ModifyTable;
 
 struct PartitionPruneInfo;		/* forward reference to struct below */

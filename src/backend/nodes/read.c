@@ -6,6 +6,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *
  * IDENTIFICATION
@@ -149,6 +151,16 @@ stringToNodeWithLocations(const char *str)
  * code should add backslashes to a string constant to ensure it is treated
  * as a single token.
  */
+const char *
+pg_strtok_peek(int *length)
+{
+	const char *saved = pg_strtok_ptr;
+	const char *token = pg_strtok(length);
+
+	pg_strtok_ptr = saved;
+	return token;
+}
+
 const char *
 pg_strtok(int *length)
 {

@@ -14,6 +14,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *	src/backend/parser/parse_utilcmd.c
  *
@@ -2358,11 +2360,16 @@ transformIndexConstraints(CreateStmtContext *cxt)
  * For a PRIMARY KEY constraint, we additionally create not-null constraints
  * for columns that don't already have them.
  */
+index_constraint_transform_hook_type index_constraint_transform_hook = NULL;
+
 static IndexStmt *
 transformIndexConstraint(Constraint *constraint, CreateStmtContext *cxt)
 {
 	IndexStmt  *index;
 	ListCell   *lc;
+
+	if (index_constraint_transform_hook)
+		index_constraint_transform_hook(constraint);
 
 	index = makeNode(IndexStmt);
 

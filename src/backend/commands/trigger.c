@@ -5,6 +5,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * IDENTIFICATION
  *	  src/backend/commands/trigger.c
@@ -12,6 +14,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "postmaster/protocol_extension.h"
 
 #include "access/genam.h"
 #include "access/htup_details.h"
@@ -3500,6 +3503,11 @@ TriggerEnabled(EState *estate, ResultRelInfo *relinfo,
 			   Bitmapset *modifiedCols,
 			   TupleTableSlot *oldslot, TupleTableSlot *newslot)
 {
+	/* A dialect may disable RI without disabling ordinary user triggers. */
+	if (MyProtocolExtension && RI_FKey_trigger_type(trigger->tgfoid) != RI_TRIGGER_NONE &&
+		RI_FKey_can_skip(trigger->tgconstraint, InvalidOid))
+		return false;
+
 	/* Check replication-role-dependent enable state */
 	if (SessionReplicationRole == SESSION_REPLICATION_ROLE_REPLICA)
 	{

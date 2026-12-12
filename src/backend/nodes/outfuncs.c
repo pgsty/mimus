@@ -5,6 +5,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *
  * IDENTIFICATION
@@ -376,6 +378,28 @@ outDatum(StringInfo str, Datum value, int typlen, bool typbyval)
 
 
 #include "outfuncs.funcs.c"
+
+/* Keep native stored ON CONFLICT queries byte-compatible with PG19. */
+static void
+_outOnConflictExpr(StringInfo str, const OnConflictExpr *node)
+{
+	WRITE_NODE_TYPE("ONCONFLICTEXPR");
+	WRITE_ENUM_FIELD(action, OnConflictAction);
+	WRITE_NODE_FIELD(arbiterElems);
+	WRITE_NODE_FIELD(arbiterWhere);
+	WRITE_OID_FIELD(constraint);
+	WRITE_ENUM_FIELD(lockStrength, LockClauseStrength);
+	WRITE_NODE_FIELD(onConflictSet);
+	WRITE_NODE_FIELD(onConflictWhere);
+	WRITE_INT_FIELD(exclRelIndex);
+	WRITE_NODE_FIELD(exclRelTlist);
+	if (node->allIndexes || node->replace || node->ignoreFailure)
+	{
+		WRITE_BOOL_FIELD(allIndexes);
+		WRITE_BOOL_FIELD(replace);
+		WRITE_BOOL_FIELD(ignoreFailure);
+	}
+}
 
 
 /*

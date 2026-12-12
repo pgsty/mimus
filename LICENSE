@@ -5,11 +5,13 @@ A. PostgreSQL and Mimus
 -----------------------
 
 PostgreSQL and PGSTY's changes to the Mimus kernel use the terms below.
+OpenHalo 19 carries the same terms for its kernel patches.
 These terms also cover the PostgreSQL and University of California
 portions of Percona Server for PostgreSQL.
 
-Mimus
+Mimus and OpenHalo 19
 Portions Copyright (c) 2026, PGSTY PTE. LTD.
+Portions Copyright (c) 2019-2026, Halo Tech Co.,Ltd.
 
 PostgreSQL Database Management System
 (also known as Postgres, formerly known as Postgres95)

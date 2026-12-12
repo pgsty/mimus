@@ -15,6 +15,8 @@
  *
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * src/backend/utils/adt/ri_triggers.c
  *
@@ -22,6 +24,7 @@
  */
 
 #include "postgres.h"
+#include "postmaster/protocol_extension.h"
 
 #include "access/genam.h"
 #include "access/htup_details.h"
@@ -33,6 +36,7 @@
 #include "catalog/index.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
+#include "catalog/partition.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_constraint.h"
@@ -201,7 +205,8 @@ typedef struct RI_QueryHashEntry
 typedef struct RI_CompareKey
 {
 	Oid			eq_opr;			/* the equality operator to apply */
-	Oid			typeid;			/* the data type to apply it to */
+	Oid			lhstype;		/* actual input types */
+	Oid			rhstype;
 } RI_CompareKey;
 
 /*
@@ -212,7 +217,8 @@ typedef struct RI_CompareHashEntry
 	RI_CompareKey key;
 	bool		valid;			/* successfully initialized? */
 	FmgrInfo	eq_opr_finfo;	/* call info for equality fn */
-	FmgrInfo	cast_func_finfo;	/* in case we must coerce input */
+	FmgrInfo	lcast_finfo;	/* optional coercions for each operand */
+	FmgrInfo	rcast_finfo;
 } RI_CompareHashEntry;
 
 /*
@@ -257,6 +263,8 @@ static List *ri_plan_dead_list = NIL;
 static bool ri_Check_Pk_Match(Relation pk_rel, Relation fk_rel,
 							  TupleTableSlot *oldslot,
 							  const RI_ConstraintInfo *riinfo);
+static bool ri_restrict_ext(TriggerData *trigdata, bool is_no_action,
+							bool before_modify, bool warn_only);
 static Datum ri_restrict(TriggerData *trigdata, bool is_no_action);
 static Datum ri_set(TriggerData *trigdata, bool is_set_null, int tgkind);
 static void quoteOneName(char *buffer, const char *name);
@@ -274,7 +282,7 @@ static void ri_BuildQueryKey(RI_QueryKey *key,
 							 int32 constr_queryno);
 static bool ri_KeysEqual(Relation rel, TupleTableSlot *oldslot, TupleTableSlot *newslot,
 						 const RI_ConstraintInfo *riinfo, bool rel_is_pk);
-static bool ri_CompareWithCast(Oid eq_opr, Oid typeid, Oid collid,
+static bool ri_CompareWithCast(Oid eq_opr, Oid lhstype, Oid rhstype, Oid collid,
 							   Datum lhs, Datum rhs);
 
 static void ri_InitHashTables(void);
@@ -285,7 +293,7 @@ static void ri_HashPreparedPlan(RI_QueryKey *key, SPIPlanPtr plan);
 static int	ri_PushExecutingPlan(SPIPlanPtr plan);
 static bool ri_PlanIsExecuting(SPIPlanPtr plan);
 static void ri_FreeDeadPlans(void);
-static RI_CompareHashEntry *ri_HashCompareOp(Oid eq_opr, Oid typeid);
+static RI_CompareHashEntry *ri_HashCompareOp(Oid eq_opr, Oid lhstype, Oid rhstype);
 
 static void ri_CheckTrigger(FunctionCallInfo fcinfo, const char *funcname,
 							int tgkind);
@@ -301,6 +309,13 @@ static bool ri_PerformCheck(const RI_ConstraintInfo *riinfo,
 							TupleTableSlot *oldslot, TupleTableSlot *newslot,
 							bool is_restrict,
 							bool detectNewRows, int expect_OK);
+static bool ri_PerformCheckExt(const RI_ConstraintInfo *riinfo,
+							   RI_QueryKey *qkey, SPIPlanPtr qplan,
+							   Relation fk_rel, Relation pk_rel,
+							   TupleTableSlot *oldslot, TupleTableSlot *newslot,
+							   bool is_restrict,
+							   bool detectNewRows, int expect_OK,
+							   bool warn_only);
 static bool ri_FastPathCheck(RI_ConstraintInfo *riinfo,
 							 Relation fk_rel, TupleTableSlot *newslot);
 static bool ri_FastPathProbeOne(Relation pk_rel, Relation idx_rel,
@@ -328,19 +343,95 @@ static void ri_populate_fastpath_metadata(RI_ConstraintInfo *riinfo,
 static void ri_ExtractValues(Relation rel, TupleTableSlot *slot,
 							 const RI_ConstraintInfo *riinfo, bool rel_is_pk,
 							 Datum *vals, char *nulls);
+static void ri_ReportViolationExt(const RI_ConstraintInfo *riinfo,
+								  Relation pk_rel, Relation fk_rel,
+								  TupleTableSlot *violatorslot, TupleDesc tupdesc,
+								  int queryno, bool is_restrict, bool partgone,
+								  bool warn_only);
 pg_noreturn static void ri_ReportViolation(const RI_ConstraintInfo *riinfo,
 										   Relation pk_rel, Relation fk_rel,
 										   TupleTableSlot *violatorslot, TupleDesc tupdesc,
 										   int queryno, bool is_restrict, bool partgone);
 
 
+void (*mysql_fk_owner_warning_hook) (Oid referencing_rel) = NULL;
+
+/*
+ * A dialect can suppress a foreign key only with the privileges of its
+ * referencing table's owner. Decide at event creation, before any RI query
+ * changes effective user. For unbound constraints we already have the table.
+ */
+bool
+RI_FKey_can_skip(Oid constraintOid, Oid referencingRel)
+{
+	if (!MyProtocolExtension || !MyProtocolExtension->foreign_key_checks ||
+		InLocalUserIdChange() || InSecurityRestrictedOperation() ||
+		MyProtocolExtension->foreign_key_checks())
+		return false;
+	if (OidIsValid(constraintOid))
+	{
+		RI_ConstraintInfo *info = ri_LoadConstraintInfo(constraintOid);
+
+		if (info->constraint_root_id != constraintOid)
+			info = ri_LoadConstraintInfo(info->constraint_root_id);
+		referencingRel = info->fk_relid;
+	}
+	if (!OidIsValid(referencingRel))
+		return false;
+	if (object_ownercheck(RelationRelationId, referencingRel, GetUserId()))
+		return true;
+	if (mysql_fk_owner_warning_hook)
+		mysql_fk_owner_warning_hook(referencingRel);
+	return false;
+}
+
+static bool
+ri_trigger_enabled(Trigger *trigger)
+{
+	if (trigger->tgenabled == TRIGGER_DISABLED)
+		return false;
+	if (SessionReplicationRole == SESSION_REPLICATION_ROLE_REPLICA)
+		return trigger->tgenabled != TRIGGER_FIRES_ON_ORIGIN;
+	return trigger->tgenabled != TRIGGER_FIRES_ON_REPLICA;
+}
+
+/* Both slots are in the leaf's layout, but either key may name root attributes. */
+static bool
+ri_SelfReferenceMatches(const RI_ConstraintInfo *riinfo, Relation leaf,
+						Relation pk_rel, TupleTableSlot *pk_slot,
+						Relation fk_rel, TupleTableSlot *fk_slot)
+{
+	for (int i = 0; i < riinfo->nkeys; i++)
+	{
+		AttrNumber	pkatt = riinfo->pk_attnums[i];
+		AttrNumber	fkatt = riinfo->fk_attnums[i];
+		Datum		pval, fval;
+		bool		pnull, fnull;
+
+		if (pk_rel != leaf)
+			pkatt = get_attnum(RelationGetRelid(leaf), RIAttName(pk_rel, pkatt));
+		if (fk_rel != leaf)
+			fkatt = get_attnum(RelationGetRelid(leaf), RIAttName(fk_rel, fkatt));
+		if (pkatt <= 0 || fkatt <= 0)
+			return false;
+		pval = slot_getattr(pk_slot, pkatt, &pnull);
+		fval = slot_getattr(fk_slot, fkatt, &fnull);
+		if (pnull || fnull ||
+			!ri_CompareWithCast(riinfo->pf_eq_oprs[i],
+								RIAttType(leaf, pkatt), RIAttType(leaf, fkatt),
+								RIAttCollation(leaf, pkatt), pval, fval))
+			return false;
+	}
+	return true;
+}
+
 /*
  * RI_FKey_check -
  *
  * Check foreign key existence (combined for INSERT and UPDATE).
  */
-static Datum
-RI_FKey_check(TriggerData *trigdata)
+static bool
+RI_FKey_check(TriggerData *trigdata, bool before_modify, bool warn_only)
 {
 	RI_ConstraintInfo *riinfo;
 	Relation	fk_rel;
@@ -365,8 +456,9 @@ RI_FKey_check(TriggerData *trigdata)
 	 * and lock on the buffer to call HeapTupleSatisfiesVisibility.  Caller
 	 * should be holding pin, but not lock.
 	 */
-	if (!table_tuple_satisfies_snapshot(trigdata->tg_relation, newslot, SnapshotSelf))
-		return PointerGetDatum(NULL);
+	if (!before_modify &&
+		!table_tuple_satisfies_snapshot(trigdata->tg_relation, newslot, SnapshotSelf))
+		return true;
 
 	fk_rel = trigdata->tg_relation;
 
@@ -378,7 +470,7 @@ RI_FKey_check(TriggerData *trigdata)
 			 * No further check needed - an all-NULL key passes every type of
 			 * foreign key constraint.
 			 */
-			return PointerGetDatum(NULL);
+			return true;
 
 		case RI_KEYS_SOME_NULL:
 
@@ -394,7 +486,7 @@ RI_FKey_check(TriggerData *trigdata)
 					 * Not allowed - MATCH FULL says either all or none of the
 					 * attributes can be NULLs
 					 */
-					ereport(ERROR,
+					ereport(warn_only ? WARNING : ERROR,
 							(errcode(ERRCODE_FOREIGN_KEY_VIOLATION),
 							 errmsg("insert or update on table \"%s\" violates foreign key constraint \"%s\"",
 									RelationGetRelationName(fk_rel),
@@ -402,7 +494,7 @@ RI_FKey_check(TriggerData *trigdata)
 							 errdetail("MATCH FULL does not allow mixing of null and nonnull key values."),
 							 errtableconstraint(fk_rel,
 												NameStr(riinfo->conname))));
-					return PointerGetDatum(NULL);
+					return false;
 
 				case FKCONSTR_MATCH_SIMPLE:
 
@@ -410,7 +502,7 @@ RI_FKey_check(TriggerData *trigdata)
 					 * MATCH SIMPLE - if ANY column is null, the key passes
 					 * the constraint.
 					 */
-					return PointerGetDatum(NULL);
+					return true;
 
 #ifdef NOT_USED
 				case FKCONSTR_MATCH_PARTIAL:
@@ -434,6 +526,33 @@ RI_FKey_check(TriggerData *trigdata)
 			break;
 	}
 
+	/* A self-reference may be satisfied by the row about to be inserted/updated. */
+	if (before_modify && !riinfo->hasperiod)
+	{
+		bool		is_part_self = false;
+		bool		is_self = (riinfo->pk_relid == RelationGetRelid(fk_rel));
+
+		if (!is_self && fk_rel->rd_rel->relispartition)
+		{
+			List	   *ancestors = get_partition_ancestors(RelationGetRelid(fk_rel));
+
+			is_part_self = list_member_oid(ancestors, riinfo->pk_relid);
+			list_free(ancestors);
+			is_self = is_part_self;
+		}
+		if (is_self)
+		{
+			Relation	pk_meta = is_part_self ? table_open(riinfo->pk_relid, AccessShareLock) : fk_rel;
+			bool		self_match = ri_SelfReferenceMatches(riinfo, fk_rel, pk_meta, newslot,
+														 fk_rel, newslot);
+
+			if (is_part_self)
+				table_close(pk_meta, AccessShareLock);
+			if (self_match)
+				return true;
+		}
+	}
+
 	/*
 	 * Fast path: probe the PK unique index directly, bypassing SPI.
 	 *
@@ -447,9 +566,10 @@ RI_FKey_check(TriggerData *trigdata)
 	 * relations, on the index and on whether the FK values need a coercion to
 	 * reach the equality operator's input type, require a SPI fallback.
 	 */
-	if (ri_fastpath_is_applicable(riinfo) &&
+	/* IGNORE preflight needs a warning instead of a thrown violation. */
+	if (!before_modify && !warn_only && ri_fastpath_is_applicable(riinfo) &&
 		ri_FastPathCheck(riinfo, fk_rel, newslot))
-		return PointerGetDatum(NULL);
+		return true;
 
 	SPI_connect();
 
@@ -555,21 +675,143 @@ RI_FKey_check(TriggerData *trigdata)
 	 * referenced side.  The reason is that our snapshot must be fresh in
 	 * order for the hack in find_inheritance_children() to work.
 	 */
-	ri_PerformCheck(riinfo, &qkey, qplan,
-					fk_rel, pk_rel,
-					NULL, newslot,
-					false,
-					pk_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE,
-					SPI_OK_SELECT);
+	{
+		bool		ok;
 
-	if (SPI_finish() != SPI_OK_FINISH)
-		elog(ERROR, "SPI_finish failed");
+		ok = ri_PerformCheckExt(riinfo, &qkey, qplan,
+								fk_rel, pk_rel,
+								NULL, newslot,
+								false,
+								pk_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE,
+								SPI_OK_SELECT, warn_only);
 
-	table_close(pk_rel, RowShareLock);
+		if (SPI_finish() != SPI_OK_FINISH)
+			elog(ERROR, "SPI_finish failed");
 
-	return PointerGetDatum(NULL);
+		table_close(pk_rel, RowShareLock);
+
+		return ok;
+	}
 }
 
+
+/*
+ * Zero-subxid IGNORE preflight checks for INSERT, UPDATE, and DELETE.
+ * Successful checks retain top-level key-share locks without allocating
+ * SubTransactionIds; failed checks emit a WARNING and skip the row before
+ * modifying the heap.  Normal AFTER triggers remain enabled as final checks.
+ */
+bool
+RI_FKey_check_insert(Relation rel, TupleTableSlot *slot)
+{
+	if (!rel->trigdesc || !rel->trigdesc->trig_insert_after_row)
+		return true;
+
+	if (MyProtocolExtension && MyProtocolExtension->foreign_key_insert &&
+		!MyProtocolExtension->foreign_key_insert(rel, NULL, slot, true))
+		return false;
+
+	for (int i = 0; i < rel->trigdesc->numtriggers; i++)
+	{
+		Trigger	   *trigger = &rel->trigdesc->triggers[i];
+		TriggerData td = {0};
+
+		if (trigger->tgfoid != F_RI_FKEY_CHECK_INS ||
+			!ri_trigger_enabled(trigger) || RI_FKey_can_skip(trigger->tgconstraint, InvalidOid))
+			continue;
+		td.type = T_TriggerData;
+		td.tg_event = TRIGGER_EVENT_INSERT | TRIGGER_EVENT_ROW;
+		td.tg_relation = rel;
+		td.tg_trigger = trigger;
+		td.tg_trigslot = slot;
+		if (!RI_FKey_check(&td, true, true))
+			return false;
+	}
+	return true;
+}
+
+bool
+RI_FKey_check_update(Relation rel, TupleTableSlot *oldslot, TupleTableSlot *newslot)
+{
+	if (!rel->trigdesc || !rel->trigdesc->trig_update_after_row)
+		return true;
+
+	if (rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE &&
+		MyProtocolExtension && MyProtocolExtension->foreign_key_insert &&
+		!MyProtocolExtension->foreign_key_insert(rel, oldslot, newslot, true))
+		return false;
+
+	for (int i = 0; i < rel->trigdesc->numtriggers; i++)
+	{
+		Trigger	   *trigger = &rel->trigdesc->triggers[i];
+		TriggerData td = {0};
+
+		if (!ri_trigger_enabled(trigger) ||
+			(RI_FKey_trigger_type(trigger->tgfoid) != RI_TRIGGER_NONE &&
+			 RI_FKey_can_skip(trigger->tgconstraint, InvalidOid)))
+			continue;
+
+		if (trigger->tgfoid == F_RI_FKEY_CHECK_UPD)
+		{
+			if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ||
+				!RI_FKey_fk_upd_check_required(trigger, rel, oldslot, newslot))
+				continue;
+			td.type = T_TriggerData;
+			td.tg_event = TRIGGER_EVENT_UPDATE | TRIGGER_EVENT_ROW;
+			td.tg_relation = rel;
+			td.tg_trigger = trigger;
+			td.tg_trigslot = oldslot;
+			td.tg_newslot = newslot;
+			if (!RI_FKey_check(&td, true, true))
+				return false;
+		}
+		else if (trigger->tgfoid == F_RI_FKEY_RESTRICT_UPD ||
+				 trigger->tgfoid == F_RI_FKEY_NOACTION_UPD)
+		{
+			if (!RI_FKey_pk_upd_check_required(trigger, rel, oldslot, newslot))
+				continue;
+			td.type = T_TriggerData;
+			td.tg_event = TRIGGER_EVENT_UPDATE | TRIGGER_EVENT_ROW;
+			td.tg_relation = rel;
+			td.tg_trigger = trigger;
+			td.tg_trigslot = oldslot;
+			td.tg_newslot = newslot;
+			if (!ri_restrict_ext(&td, trigger->tgfoid == F_RI_FKEY_NOACTION_UPD,
+								 true, true))
+				return false;
+		}
+	}
+	return true;
+}
+
+bool
+RI_FKey_check_delete(Relation rel, TupleTableSlot *oldslot)
+{
+	if (!rel->trigdesc || !rel->trigdesc->trig_delete_after_row)
+		return true;
+
+	for (int i = 0; i < rel->trigdesc->numtriggers; i++)
+	{
+		Trigger	   *trigger = &rel->trigdesc->triggers[i];
+		TriggerData td = {0};
+
+		if ((trigger->tgfoid != F_RI_FKEY_RESTRICT_DEL &&
+			 trigger->tgfoid != F_RI_FKEY_NOACTION_DEL) ||
+			!ri_trigger_enabled(trigger) || RI_FKey_can_skip(trigger->tgconstraint, InvalidOid))
+			continue;
+		if (!RI_FKey_pk_upd_check_required(trigger, rel, oldslot, NULL))
+			continue;
+		td.type = T_TriggerData;
+		td.tg_event = TRIGGER_EVENT_DELETE | TRIGGER_EVENT_ROW;
+		td.tg_relation = rel;
+		td.tg_trigger = trigger;
+		td.tg_trigslot = oldslot;
+		if (!ri_restrict_ext(&td, trigger->tgfoid == F_RI_FKEY_NOACTION_DEL,
+							 true, true))
+			return false;
+	}
+	return true;
+}
 
 /*
  * RI_FKey_check_ins -
@@ -583,7 +825,8 @@ RI_FKey_check_ins(PG_FUNCTION_ARGS)
 	ri_CheckTrigger(fcinfo, "RI_FKey_check_ins", RI_TRIGTYPE_INSERT);
 
 	/* Share code with UPDATE case. */
-	return RI_FKey_check((TriggerData *) fcinfo->context);
+	(void) RI_FKey_check((TriggerData *) fcinfo->context, false, false);
+	return PointerGetDatum(NULL);
 }
 
 
@@ -599,7 +842,8 @@ RI_FKey_check_upd(PG_FUNCTION_ARGS)
 	ri_CheckTrigger(fcinfo, "RI_FKey_check_upd", RI_TRIGTYPE_UPDATE);
 
 	/* Share code with INSERT case. */
-	return RI_FKey_check((TriggerData *) fcinfo->context);
+	(void) RI_FKey_check((TriggerData *) fcinfo->context, false, false);
+	return PointerGetDatum(NULL);
 }
 
 
@@ -817,12 +1061,21 @@ RI_FKey_restrict_upd(PG_FUNCTION_ARGS)
 static Datum
 ri_restrict(TriggerData *trigdata, bool is_no_action)
 {
+	(void) ri_restrict_ext(trigdata, is_no_action, false, false);
+	return PointerGetDatum(NULL);
+}
+
+static bool
+ri_restrict_ext(TriggerData *trigdata, bool is_no_action,
+				bool before_modify, bool warn_only)
+{
 	const RI_ConstraintInfo *riinfo;
 	Relation	fk_rel;
 	Relation	pk_rel;
 	TupleTableSlot *oldslot;
 	RI_QueryKey qkey;
 	SPIPlanPtr	qplan;
+	bool		ok;
 
 	riinfo = ri_FetchConstraintInfo(trigdata->tg_trigger,
 									trigdata->tg_relation, true);
@@ -841,16 +1094,143 @@ ri_restrict(TriggerData *trigdata, bool is_no_action)
 	 * If another PK row now exists providing the old key values, we should
 	 * not do anything.  However, this check should only be made in the NO
 	 * ACTION case; in RESTRICT cases we don't wish to allow another row to be
-	 * substituted.
+	 * substituted.  Skip when before_modify is true because oldslot itself is
+	 * still live in pk_rel.
 	 *
 	 * If the foreign key has PERIOD, we incorporate looking for replacement
 	 * rows in the main SQL query below, so we needn't do it here.
 	 */
-	if (is_no_action && !riinfo->hasperiod &&
+	if (!before_modify && is_no_action && !riinfo->hasperiod &&
 		ri_Check_Pk_Match(pk_rel, fk_rel, oldslot, riinfo))
 	{
 		table_close(fk_rel, RowShareLock);
-		return PointerGetDatum(NULL);
+		return true;
+	}
+
+	/*
+	 * Pre-modify self-referencing check: if oldslot's own FK columns match its
+	 * PK columns, exclude oldslot's (tableoid, ctid) so a self-referencing row
+	 * does not block its own DELETE IGNORE / UPDATE IGNORE unless another row
+	 * points to it.
+	 */
+	if (before_modify && !riinfo->hasperiod && ItemPointerIsValid(&oldslot->tts_tid))
+	{
+		bool		is_part_self = false;
+		bool		is_self = (RelationGetRelid(pk_rel) == RelationGetRelid(fk_rel));
+
+		if (!is_self && pk_rel->rd_rel->relispartition)
+		{
+			List	   *ancestors = get_partition_ancestors(RelationGetRelid(pk_rel));
+
+			is_part_self = list_member_oid(ancestors, RelationGetRelid(fk_rel));
+			list_free(ancestors);
+			is_self = is_part_self;
+		}
+		if (is_self)
+		{
+			TupleTableSlot *newslot = trigdata->tg_newslot;
+
+			/* An UPDATE can leave its own FK pointing at the obsolete PK. */
+			if (newslot &&
+				ri_SelfReferenceMatches(riinfo, pk_rel, pk_rel, oldslot, fk_rel, newslot) &&
+				!ri_SelfReferenceMatches(riinfo, pk_rel, pk_rel, newslot, fk_rel, newslot))
+			{
+				ri_ReportViolationExt(riinfo, pk_rel, fk_rel, oldslot, NULL,
+									  is_no_action ? RI_PLAN_NO_ACTION : RI_PLAN_RESTRICT,
+									  !is_no_action, false, warn_only);
+				table_close(fk_rel, RowShareLock);
+				return false;
+			}
+			if (ri_SelfReferenceMatches(riinfo, pk_rel, pk_rel, oldslot, fk_rel, oldslot))
+			{
+				StringInfoData querybuf;
+				char		fkrelname[MAX_QUOTED_REL_NAME_LEN];
+				char		attname[MAX_QUOTED_NAME_LEN];
+				char		paramname[16];
+				const char *querysep = "WHERE";
+				const char *fk_only = fk_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ? "" : "ONLY ";
+				Oid			queryoids[RI_MAX_NUMKEYS + 2];
+				Datum		vals[RI_MAX_NUMKEYS + 2];
+				char		nulls[RI_MAX_NUMKEYS + 2];
+				int			nargs;
+				Oid			save_userid;
+				int			save_sec_context;
+				int			spi_result = 0;
+				bool		referenced;
+
+				SPI_connect();
+				initStringInfo(&querybuf);
+				quoteRelationName(fkrelname, fk_rel);
+				appendStringInfo(&querybuf, "SELECT 1 FROM %s%s x", fk_only, fkrelname);
+				for (int i = 0; i < riinfo->nkeys; i++)
+				{
+					Oid			pk_type = RIAttType(pk_rel, riinfo->pk_attnums[i]);
+					Oid			fk_type = RIAttType(fk_rel, riinfo->fk_attnums[i]);
+
+					quoteOneName(attname, RIAttName(fk_rel, riinfo->fk_attnums[i]));
+					sprintf(paramname, "$%d", i + 1);
+					ri_GenerateQual(&querybuf, querysep, paramname, pk_type,
+									riinfo->pf_eq_oprs[i], attname, fk_type);
+					querysep = "AND";
+					queryoids[i] = pk_type;
+				}
+				ri_ExtractValues(pk_rel, oldslot, riinfo, true, vals, nulls);
+				if (is_part_self)
+				{
+					appendStringInfo(&querybuf,
+									 " AND (x.tableoid OPERATOR(pg_catalog.<>) $%d OR x.ctid OPERATOR(pg_catalog.<>) $%d) FOR KEY SHARE OF x",
+									 riinfo->nkeys + 1, riinfo->nkeys + 2);
+					queryoids[riinfo->nkeys] = OIDOID;
+					vals[riinfo->nkeys] = ObjectIdGetDatum(RelationGetRelid(pk_rel));
+					nulls[riinfo->nkeys] = ' ';
+					queryoids[riinfo->nkeys + 1] = TIDOID;
+					vals[riinfo->nkeys + 1] = ItemPointerGetDatum(&oldslot->tts_tid);
+					nulls[riinfo->nkeys + 1] = ' ';
+					nargs = riinfo->nkeys + 2;
+				}
+				else
+				{
+					appendStringInfo(&querybuf, " AND x.ctid OPERATOR(pg_catalog.<>) $%d FOR KEY SHARE OF x",
+									 riinfo->nkeys + 1);
+					queryoids[riinfo->nkeys] = TIDOID;
+					vals[riinfo->nkeys] = ItemPointerGetDatum(&oldslot->tts_tid);
+					nulls[riinfo->nkeys] = ' ';
+					nargs = riinfo->nkeys + 1;
+				}
+
+				GetUserIdAndSecContext(&save_userid, &save_sec_context);
+				SetUserIdAndSecContext(RelationGetForm(fk_rel)->relowner,
+									   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
+									   SECURITY_NOFORCE_RLS);
+				PG_TRY();
+				{
+					SPIPlanPtr	plan = SPI_prepare(querybuf.data, nargs, queryoids);
+
+					if (plan == NULL)
+						elog(ERROR, "SPI_prepare failed: %s", SPI_result_code_string(SPI_result));
+					/* SPI must scan the latest snapshot even in transaction-snapshot mode. */
+					CommandCounterIncrement();
+					spi_result = SPI_execute_snapshot(plan, vals, nulls, GetLatestSnapshot(),
+													  InvalidSnapshot, false, false, 1);
+				}
+				PG_FINALLY();
+				{
+					SetUserIdAndSecContext(save_userid, save_sec_context);
+				}
+				PG_END_TRY();
+				if (spi_result != SPI_OK_SELECT)
+					elog(ERROR, "SPI_execute_snapshot returned %s", SPI_result_code_string(spi_result));
+				referenced = (SPI_processed != 0);
+				if (referenced)
+					ri_ReportViolationExt(riinfo, pk_rel, fk_rel, oldslot, NULL,
+										  is_no_action ? RI_PLAN_NO_ACTION : RI_PLAN_RESTRICT,
+										  !is_no_action, false, warn_only);
+				if (SPI_finish() != SPI_OK_FINISH)
+					elog(ERROR, "SPI_finish failed");
+				table_close(fk_rel, RowShareLock);
+				return !referenced;
+			}
+		}
 	}
 
 	SPI_connect();
@@ -996,19 +1376,19 @@ ri_restrict(TriggerData *trigdata, bool is_no_action)
 	/*
 	 * We have a plan now. Run it to check for existing references.
 	 */
-	ri_PerformCheck(riinfo, &qkey, qplan,
-					fk_rel, pk_rel,
-					oldslot, NULL,
-					!is_no_action,
-					true,		/* must detect new rows */
-					SPI_OK_SELECT);
+	ok = ri_PerformCheckExt(riinfo, &qkey, qplan,
+							fk_rel, pk_rel,
+							oldslot, NULL,
+							!is_no_action,
+							true,	/* must detect new rows */
+							SPI_OK_SELECT, warn_only);
 
 	if (SPI_finish() != SPI_OK_FINISH)
 		elog(ERROR, "SPI_finish failed");
 
 	table_close(fk_rel, RowShareLock);
 
-	return PointerGetDatum(NULL);
+	return ok;
 }
 
 
@@ -2644,6 +3024,20 @@ ri_PerformCheck(const RI_ConstraintInfo *riinfo,
 				bool is_restrict,
 				bool detectNewRows, int expect_OK)
 {
+	return ri_PerformCheckExt(riinfo, qkey, qplan, fk_rel, pk_rel,
+							  oldslot, newslot, is_restrict,
+							  detectNewRows, expect_OK, false);
+}
+
+static bool
+ri_PerformCheckExt(const RI_ConstraintInfo *riinfo,
+				   RI_QueryKey *qkey, SPIPlanPtr qplan,
+				   Relation fk_rel, Relation pk_rel,
+				   TupleTableSlot *oldslot, TupleTableSlot *newslot,
+				   bool is_restrict,
+				   bool detectNewRows, int expect_OK,
+				   bool warn_only)
+{
 	Relation	query_rel,
 				source_rel;
 	bool		source_is_pk;
@@ -2794,13 +3188,20 @@ ri_PerformCheck(const RI_ConstraintInfo *riinfo,
 
 	/* XXX wouldn't it be clearer to do this part at the caller? */
 	if (qkey->constr_queryno != RI_PLAN_CHECK_LOOKUPPK_FROM_PK &&
-		expect_OK == SPI_OK_SELECT &&
-		(SPI_processed == 0) == (qkey->constr_queryno == RI_PLAN_CHECK_LOOKUPPK))
-		ri_ReportViolation(riinfo,
-						   pk_rel, fk_rel,
-						   newslot ? newslot : oldslot,
-						   NULL,
-						   qkey->constr_queryno, is_restrict, false);
+		expect_OK == SPI_OK_SELECT)
+	{
+		if ((SPI_processed == 0) == (qkey->constr_queryno == RI_PLAN_CHECK_LOOKUPPK))
+		{
+			ri_ReportViolationExt(riinfo,
+								  pk_rel, fk_rel,
+								  newslot ? newslot : oldslot,
+								  NULL,
+								  qkey->constr_queryno, is_restrict, false,
+								  warn_only);
+			return false;
+		}
+		return true;
+	}
 
 	return SPI_processed != 0;
 }
@@ -3459,6 +3860,19 @@ ri_ReportViolation(const RI_ConstraintInfo *riinfo,
 				   TupleTableSlot *violatorslot, TupleDesc tupdesc,
 				   int queryno, bool is_restrict, bool partgone)
 {
+	ri_ReportViolationExt(riinfo, pk_rel, fk_rel, violatorslot, tupdesc,
+						  queryno, is_restrict, partgone, false);
+	pg_unreachable();
+}
+
+static void
+ri_ReportViolationExt(const RI_ConstraintInfo *riinfo,
+					  Relation pk_rel, Relation fk_rel,
+					  TupleTableSlot *violatorslot, TupleDesc tupdesc,
+					  int queryno, bool is_restrict, bool partgone,
+					  bool warn_only)
+{
+	int			elevel = warn_only ? WARNING : ERROR;
 	StringInfoData key_names;
 	StringInfoData key_values;
 	bool		onfk;
@@ -3565,7 +3979,7 @@ ri_ReportViolation(const RI_ConstraintInfo *riinfo,
 	}
 
 	if (partgone)
-		ereport(ERROR,
+		ereport(elevel,
 				(errcode(ERRCODE_FOREIGN_KEY_VIOLATION),
 				 errmsg("removing partition \"%s\" violates foreign key constraint \"%s\"",
 						RelationGetRelationName(pk_rel),
@@ -3575,7 +3989,7 @@ ri_ReportViolation(const RI_ConstraintInfo *riinfo,
 						   RelationGetRelationName(fk_rel)),
 				 errtableconstraint(fk_rel, NameStr(riinfo->conname))));
 	else if (onfk)
-		ereport(ERROR,
+		ereport(elevel,
 				(errcode(ERRCODE_FOREIGN_KEY_VIOLATION),
 				 errmsg("insert or update on table \"%s\" violates foreign key constraint \"%s\"",
 						RelationGetRelationName(fk_rel),
@@ -3588,7 +4002,7 @@ ri_ReportViolation(const RI_ConstraintInfo *riinfo,
 						   RelationGetRelationName(pk_rel)),
 				 errtableconstraint(fk_rel, NameStr(riinfo->conname))));
 	else if (is_restrict)
-		ereport(ERROR,
+		ereport(elevel,
 				(errcode(ERRCODE_RESTRICT_VIOLATION),
 				 errmsg("update or delete on table \"%s\" violates RESTRICT setting of foreign key constraint \"%s\" on table \"%s\"",
 						RelationGetRelationName(pk_rel),
@@ -3602,7 +4016,7 @@ ri_ReportViolation(const RI_ConstraintInfo *riinfo,
 						   RelationGetRelationName(fk_rel)),
 				 errtableconstraint(fk_rel, NameStr(riinfo->conname))));
 	else
-		ereport(ERROR,
+		ereport(elevel,
 				(errcode(ERRCODE_FOREIGN_KEY_VIOLATION),
 				 errmsg("update or delete on table \"%s\" violates foreign key constraint \"%s\" on table \"%s\"",
 						RelationGetRelationName(pk_rel),
@@ -3948,6 +4362,7 @@ ri_KeysEqual(Relation rel, TupleTableSlot *oldslot, TupleTableSlot *newslot,
 		else
 		{
 			Oid			eq_opr;
+			Oid			typeid = RIAttType(rel, attnums[i]);
 
 			/*
 			 * When comparing the PERIOD columns we can skip the check
@@ -3964,7 +4379,7 @@ ri_KeysEqual(Relation rel, TupleTableSlot *oldslot, TupleTableSlot *newslot,
 			 * operator.  Changes that compare equal will still satisfy the
 			 * constraint after the update.
 			 */
-			if (!ri_CompareWithCast(eq_opr, RIAttType(rel, attnums[i]), RIAttCollation(rel, attnums[i]),
+			if (!ri_CompareWithCast(eq_opr, typeid, typeid, RIAttCollation(rel, attnums[i]),
 									newvalue, oldvalue))
 				return false;
 		}
@@ -3973,6 +4388,22 @@ ri_KeysEqual(Relation rel, TupleTableSlot *oldslot, TupleTableSlot *newslot,
 	return true;
 }
 
+
+/* Check each distinct cast once, as for a same-type RI comparison. */
+static Datum
+ri_CastOperand(FmgrInfo *cast, Datum value, bool check_acl)
+{
+	if (check_acl)
+	{
+		AclResult	aclresult = object_aclcheck(ProcedureRelationId, cast->fn_oid,
+												GetUserId(), ACL_EXECUTE);
+
+		if (aclresult != ACLCHECK_OK)
+			aclcheck_error(aclresult, OBJECT_FUNCTION, get_func_name(cast->fn_oid));
+		InvokeFunctionExecuteHook(cast->fn_oid);
+	}
+	return FunctionCall3(cast, value, Int32GetDatum(-1), BoolGetDatum(false));
+}
 
 /*
  * ri_CompareWithCast -
@@ -3985,33 +4416,16 @@ ri_KeysEqual(Relation rel, TupleTableSlot *oldslot, TupleTableSlot *newslot,
  * NB: we have already checked that neither value is null.
  */
 static bool
-ri_CompareWithCast(Oid eq_opr, Oid typeid, Oid collid,
+ri_CompareWithCast(Oid eq_opr, Oid lhstype, Oid rhstype, Oid collid,
 				   Datum lhs, Datum rhs)
 {
-	RI_CompareHashEntry *entry = ri_HashCompareOp(eq_opr, typeid);
+	RI_CompareHashEntry *entry = ri_HashCompareOp(eq_opr, lhstype, rhstype);
 
-	/* Do we need to cast the values? */
-	if (OidIsValid(entry->cast_func_finfo.fn_oid))
-	{
-		Oid			castfunc = entry->cast_func_finfo.fn_oid;
-		AclResult	aclresult;
-
-		aclresult = object_aclcheck(ProcedureRelationId, castfunc,
-									GetUserId(), ACL_EXECUTE);
-		if (aclresult != ACLCHECK_OK)
-			aclcheck_error(aclresult, OBJECT_FUNCTION,
-						   get_func_name(castfunc));
-		InvokeFunctionExecuteHook(castfunc);
-
-		lhs = FunctionCall3(&entry->cast_func_finfo,
-							lhs,
-							Int32GetDatum(-1),	/* typmod */
-							BoolGetDatum(false));	/* implicit coercion */
-		rhs = FunctionCall3(&entry->cast_func_finfo,
-							rhs,
-							Int32GetDatum(-1),	/* typmod */
-							BoolGetDatum(false));	/* implicit coercion */
-	}
+	if (OidIsValid(entry->lcast_finfo.fn_oid))
+		lhs = ri_CastOperand(&entry->lcast_finfo, lhs, true);
+	if (OidIsValid(entry->rcast_finfo.fn_oid))
+		rhs = ri_CastOperand(&entry->rcast_finfo, rhs,
+							 entry->rcast_finfo.fn_oid != entry->lcast_finfo.fn_oid);
 
 	/*
 	 * Apply the comparison operator.
@@ -4034,6 +4448,29 @@ ri_CompareWithCast(Oid eq_opr, Oid typeid, Oid collid,
 	return DatumGetBool(FunctionCall2Coll(&entry->eq_opr_finfo, collid, lhs, rhs));
 }
 
+/* Resolve the implicit cast selected for this side of the FK operator. */
+static void
+ri_InitCompareCast(FmgrInfo *info, Oid target, Oid source)
+{
+	Oid			func = InvalidOid;
+
+	if (target != source)
+	{
+		CoercionPathType path = find_coercion_pathway(target, source,
+													  COERCION_IMPLICIT, &func);
+
+		/* Includes binary-compatible polymorphic inputs such as anyenum. */
+		if (path != COERCION_PATH_FUNC && path != COERCION_PATH_RELABELTYPE &&
+			!IsBinaryCoercible(source, target))
+			elog(ERROR, "no conversion function from %s to %s",
+				 format_type_be(source), format_type_be(target));
+	}
+	if (OidIsValid(func))
+		fmgr_info_cxt(func, info, TopMemoryContext);
+	else
+		info->fn_oid = InvalidOid;
+}
+
 /*
  * ri_HashCompareOp -
  *
@@ -4041,7 +4478,7 @@ ri_CompareWithCast(Oid eq_opr, Oid typeid, Oid collid,
  * if not.
  */
 static RI_CompareHashEntry *
-ri_HashCompareOp(Oid eq_opr, Oid typeid)
+ri_HashCompareOp(Oid eq_opr, Oid lhstype, Oid rhstype)
 {
 	RI_CompareKey key;
 	RI_CompareHashEntry *entry;
@@ -4058,7 +4495,8 @@ ri_HashCompareOp(Oid eq_opr, Oid typeid)
 	 * contains no struct padding.
 	 */
 	key.eq_opr = eq_opr;
-	key.typeid = typeid;
+	key.lhstype = lhstype;
+	key.rhstype = rhstype;
 	entry = (RI_CompareHashEntry *) hash_search(ri_compare_cache,
 												&key,
 												HASH_ENTER, &found);
@@ -4073,55 +4511,15 @@ ri_HashCompareOp(Oid eq_opr, Oid typeid)
 	if (!entry->valid)
 	{
 		Oid			lefttype,
-					righttype,
-					castfunc;
-		CoercionPathType pathtype;
+					righttype;
 
-		/* We always need to know how to call the equality operator */
-		fmgr_info_cxt(get_opcode(eq_opr), &entry->eq_opr_finfo,
-					  TopMemoryContext);
-
-		/*
-		 * If we chose to use a cast from FK to PK type, we may have to apply
-		 * the cast function to get to the operator's input type.
-		 *
-		 * XXX eventually it would be good to support array-coercion cases
-		 * here and in ri_CompareWithCast().  At the moment there is no point
-		 * because cases involving nonidentical array types will be rejected
-		 * at constraint creation time.
-		 *
-		 * XXX perhaps also consider supporting CoerceViaIO?  No need at the
-		 * moment since that will never be generated for implicit coercions.
-		 */
+		fmgr_info_cxt(get_opcode(eq_opr), &entry->eq_opr_finfo, TopMemoryContext);
 		op_input_types(eq_opr, &lefttype, &righttype);
-		Assert(lefttype == righttype);
-		if (typeid == lefttype)
-			castfunc = InvalidOid;	/* simplest case */
+		ri_InitCompareCast(&entry->lcast_finfo, lefttype, lhstype);
+		if (lefttype == righttype && lhstype == rhstype)
+			entry->rcast_finfo = entry->lcast_finfo;
 		else
-		{
-			pathtype = find_coercion_pathway(lefttype, typeid,
-											 COERCION_IMPLICIT,
-											 &castfunc);
-			if (pathtype != COERCION_PATH_FUNC &&
-				pathtype != COERCION_PATH_RELABELTYPE)
-			{
-				/*
-				 * The declared input type of the eq_opr might be a
-				 * polymorphic type such as ANYARRAY or ANYENUM, or other
-				 * special cases such as RECORD; find_coercion_pathway
-				 * currently doesn't subsume these special cases.
-				 */
-				if (!IsBinaryCoercible(typeid, lefttype))
-					elog(ERROR, "no conversion function from %s to %s",
-						 format_type_be(typeid),
-						 format_type_be(lefttype));
-			}
-		}
-		if (OidIsValid(castfunc))
-			fmgr_info_cxt(castfunc, &entry->cast_func_finfo,
-						  TopMemoryContext);
-		else
-			entry->cast_func_finfo.fn_oid = InvalidOid;
+			ri_InitCompareCast(&entry->rcast_finfo, righttype, rhstype);
 		entry->valid = true;
 	}
 

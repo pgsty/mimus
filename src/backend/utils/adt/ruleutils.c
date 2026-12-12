@@ -49,6 +49,7 @@
 #include "nodes/pathnodes.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_agg.h"
+#include "parser/parse_coerce.h"
 #include "parser/parse_func.h"
 #include "parser/parse_oper.h"
 #include "parser/parse_relation.h"
@@ -10921,11 +10922,16 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
 	bool		use_variadic;
 	ListCell   *l;
 
+	/* A dialect cast in a stored expression can be restored through libpq. */
+	bool		castsyntax = (expr->funcformat == COERCE_IMPLICIT_CAST ||
+							  expr->funcformat == COERCE_EXPLICIT_CAST) &&
+		!is_mysql_cast_function(exprType(linitial(expr->args)), expr->funcresulttype, funcoid);
+
 	/*
 	 * If the function call came from an implicit coercion, then just show the
 	 * first argument --- unless caller wants to see implicit coercions.
 	 */
-	if (expr->funcformat == COERCE_IMPLICIT_CAST && !showimplicit)
+	if (castsyntax && expr->funcformat == COERCE_IMPLICIT_CAST && !showimplicit)
 	{
 		get_rule_expr_paren((Node *) linitial(expr->args), context,
 							false, (Node *) expr);
@@ -10936,8 +10942,7 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
 	 * If the function call came from a cast, then show the first argument
 	 * plus an explicit cast operation.
 	 */
-	if (expr->funcformat == COERCE_EXPLICIT_CAST ||
-		expr->funcformat == COERCE_IMPLICIT_CAST)
+	if (castsyntax)
 	{
 		Node	   *arg = linitial(expr->args);
 		Oid			rettype = expr->funcresulttype;

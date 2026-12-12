@@ -5,6 +5,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *
  * IDENTIFICATION
@@ -43,6 +45,7 @@
 #include "catalog/pg_ts_template.h"
 #include "commands/alter.h"
 #include "commands/collationcmds.h"
+#include "utils/pg_locale.h"
 #include "commands/dbcommands.h"
 #include "commands/defrem.h"
 #include "commands/event_trigger.h"
@@ -268,6 +271,7 @@ AlterObjectRename_internal(Relation rel, Oid objectId, const char *new_name)
 	{
 		Form_pg_collation coll = (Form_pg_collation) GETSTRUCT(oldtup);
 
+		check_mysql_collation_change(coll->oid);
 		IsThereCollationInNamespace(new_name, coll->collnamespace);
 	}
 	else if (classId == OperatorClassRelationId)
@@ -772,6 +776,7 @@ AlterObjectNamespace_internal(Relation rel, Oid objid, Oid nspOid)
 	{
 		Form_pg_collation coll = (Form_pg_collation) GETSTRUCT(tup);
 
+		check_mysql_collation_change(coll->oid);
 		IsThereCollationInNamespace(NameStr(coll->collname), nspOid);
 	}
 	else if (classId == OperatorClassRelationId)

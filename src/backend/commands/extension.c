@@ -43,6 +43,7 @@
 #include "catalog/objectaccess.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_collation.h"
+#include "utils/pg_locale.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_depend.h"
 #include "catalog/pg_extension.h"
@@ -3996,6 +3997,20 @@ ExecAlterExtensionContentsStmt(AlterExtensionContentsStmt *stmt,
 	/* Permission check: must own target object, too */
 	check_object_ownership(GetUserId(), stmt->objtype, object,
 						   stmt->object, relation);
+
+	if (object.classId == CollationRelationId)
+	{
+		if (stmt->action < 0)
+			check_mysql_collation_change(object.objectId);
+		else if (strcmp(stmt->extname, "pg_mysql") == 0)
+		{
+			char *name = get_collation_name(object.objectId);
+
+			if (strcmp(name, "utf8mb4_general_ci") == 0 || strcmp(name, "utf8mb4_bin") == 0)
+				ereport(ERROR, (errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+								errmsg("pg_mysql must create its managed collations during installation")));
+		}
+	}
 
 	/* Do the update, recursing to any dependent objects */
 	ExecAlterExtensionContentsRecurse(stmt, extension, object);

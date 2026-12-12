@@ -9,6 +9,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * src/include/nodes/primnodes.h
  *
@@ -2375,6 +2377,8 @@ typedef struct FromExpr
  */
 typedef struct OnConflictExpr
 {
+	pg_node_attr(custom_read_write)
+
 	NodeTag		type;
 	OnConflictAction action;	/* DO NOTHING, SELECT, or UPDATE */
 
@@ -2394,6 +2398,11 @@ typedef struct OnConflictExpr
 	Node	   *onConflictWhere;	/* qualifiers to restrict SELECT/UPDATE */
 	int			exclRelIndex;	/* RT index of 'excluded' relation */
 	List	   *exclRelTlist;	/* tlist of the EXCLUDED pseudo relation */
+
+	/* Optional trailing fields preserve the native PG19 serialized layout. */
+	bool		allIndexes;
+	bool		replace;		/* delete conflicts before inserting */
+	bool		ignoreFailure;	/* skip rows violating foreign keys */
 } OnConflictExpr;
 
 #endif							/* PRIMNODES_H */

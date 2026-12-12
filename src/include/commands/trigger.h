@@ -5,6 +5,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * src/include/commands/trigger.h
  *
@@ -260,6 +262,12 @@ extern void ExecASTruncateTriggers(EState *estate,
 								   ResultRelInfo *relinfo);
 
 extern void AfterTriggerBeginXact(void);
+extern PGDLLIMPORT void (*mysql_fk_owner_warning_hook) (Oid referencing_rel);
+extern bool RI_FKey_can_skip(Oid constraintOid, Oid referencingRel);
+extern bool RI_FKey_check_insert(Relation rel, TupleTableSlot *slot);
+extern bool RI_FKey_check_update(Relation rel, TupleTableSlot *oldslot,
+								 TupleTableSlot *newslot);
+extern bool RI_FKey_check_delete(Relation rel, TupleTableSlot *oldslot);
 extern void AfterTriggerBeginQuery(void);
 extern void AfterTriggerEndQuery(EState *estate);
 extern void AfterTriggerFireDeferred(void);

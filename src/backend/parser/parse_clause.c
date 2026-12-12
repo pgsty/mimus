@@ -5,6 +5,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *
  * IDENTIFICATION
@@ -3313,7 +3315,8 @@ transformOnConflictArbiter(ParseState *pstate,
 	*constraint = InvalidOid;
 
 	if ((onConflictClause->action == ONCONFLICT_UPDATE ||
-		 onConflictClause->action == ONCONFLICT_SELECT) && !infer)
+		 onConflictClause->action == ONCONFLICT_SELECT) && !infer &&
+		!onConflictClause->allIndexes)
 		ereport(ERROR,
 				errcode(ERRCODE_SYNTAX_ERROR),
 				errmsg("ON CONFLICT DO %s requires inference specification or constraint name",

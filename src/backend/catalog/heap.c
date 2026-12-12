@@ -5,6 +5,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *
  * IDENTIFICATION
@@ -28,6 +30,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "commands/trigger.h"
 
 #include "access/genam.h"
 #include "access/multixact.h"
@@ -4089,6 +4092,8 @@ heap_truncate_one_rel(Relation rel)
 	}
 }
 
+static List *heap_truncate_find_FKs_internal(List *relationIds, bool allow_skip);
+
 /*
  * heap_truncate_check_FKs
  *		Check for foreign keys referencing a list of relations that
@@ -4108,6 +4113,7 @@ heap_truncate_check_FKs(List *relations, bool tempTables)
 	List	   *oids = NIL;
 	List	   *dependents;
 	ListCell   *cell;
+
 
 	/*
 	 * Build a list of OIDs of the interesting relations.
@@ -4136,7 +4142,7 @@ heap_truncate_check_FKs(List *relations, bool tempTables)
 	 * Otherwise, must scan pg_constraint.  We make one pass with all the
 	 * relations considered; if this finds nothing, then all is well.
 	 */
-	dependents = heap_truncate_find_FKs(oids);
+	dependents = heap_truncate_find_FKs_internal(oids, !tempTables);
 	if (dependents == NIL)
 		return;
 
@@ -4152,7 +4158,7 @@ heap_truncate_check_FKs(List *relations, bool tempTables)
 		Oid			relid = lfirst_oid(cell);
 		ListCell   *cell2;
 
-		dependents = heap_truncate_find_FKs(list_make1_oid(relid));
+		dependents = heap_truncate_find_FKs_internal(list_make1_oid(relid), !tempTables);
 
 		foreach(cell2, dependents)
 		{
@@ -4200,6 +4206,13 @@ heap_truncate_check_FKs(List *relations, bool tempTables)
 List *
 heap_truncate_find_FKs(List *relationIds)
 {
+	/* Explicit CASCADE still follows every dependency and checks its ACL. */
+	return heap_truncate_find_FKs_internal(relationIds, false);
+}
+
+static List *
+heap_truncate_find_FKs_internal(List *relationIds, bool allow_skip)
+{
 	List	   *result = NIL;
 	List	   *oids;
 	List	   *parent_cons;
@@ -4235,6 +4248,8 @@ restart:
 
 		/* Not referencing one of our list of tables */
 		if (!list_member_oid(oids, con->confrelid))
+			continue;
+		if (allow_skip && RI_FKey_can_skip(con->oid, InvalidOid))
 			continue;
 
 		/*

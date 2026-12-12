@@ -5,6 +5,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *
  * IDENTIFICATION
@@ -13,6 +15,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "postmaster/protocol_extension.h"
 
 #include "access/htup_details.h"
 #include "access/multixact.h"
@@ -101,6 +104,7 @@ static void init_params(ParseState *pstate, List *options, bool for_identity,
 						bool *is_called,
 						bool *need_seq_rewrite,
 						List **owned_by);
+static void do_setval(Oid relid, int64 next, bool iscalled, bool advance_only);
 static void process_owned_by(Relation seqrel, List *owned_by, bool for_identity);
 
 
@@ -670,6 +674,8 @@ nextval_internal(Oid relid, bool check_permissions)
 	/* read-only transactions may only modify temp sequences */
 	if (!seqrel->rd_islocaltemp)
 		PreventCommandIfReadOnly("nextval()");
+	if (MyProtocolExtension && MyProtocolExtension->sequence_write)
+		MyProtocolExtension->sequence_write(seqrel);
 
 	/*
 	 * Forbid this during parallel operation because, to make it work, the
@@ -954,8 +960,8 @@ lastval(PG_FUNCTION_ARGS)
  * it is the only way to clear the is_called flag in an existing
  * sequence.
  */
-void
-SetSequence(Oid relid, int64 next, bool iscalled)
+static void
+do_setval(Oid relid, int64 next, bool iscalled, bool advance_only)
 {
 	SeqTable	elm;
 	Relation	seqrel;
@@ -982,11 +988,22 @@ SetSequence(Oid relid, int64 next, bool iscalled)
 	pgsform = (Form_pg_sequence) GETSTRUCT(pgstuple);
 	maxv = pgsform->seqmax;
 	minv = pgsform->seqmin;
+	/* Cached or cycling sequences cannot promise a monotonic next value. */
+	if (advance_only &&
+		(pgsform->seqincrement != 1 || pgsform->seqcache != 1 || pgsform->seqcycle))
+	{
+		ReleaseSysCache(pgstuple);
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("monotonic sequence advancement requires INCREMENT 1 CACHE 1 NO CYCLE")));
+	}
 	ReleaseSysCache(pgstuple);
 
 	/* read-only transactions may only modify temp sequences */
 	if (!seqrel->rd_islocaltemp)
 		PreventCommandIfReadOnly("setval()");
+	if (MyProtocolExtension && MyProtocolExtension->sequence_write)
+		MyProtocolExtension->sequence_write(seqrel);
 
 	/*
 	 * Forbid this during parallel operation because, to make it work, the
@@ -1004,6 +1021,20 @@ SetSequence(Oid relid, int64 next, bool iscalled)
 				 errmsg("setval: value %" PRId64 " is out of bounds for sequence \"%s\" (%" PRId64 "..%" PRId64 ")",
 						next, RelationGetRelationName(seqrel),
 						minv, maxv)));
+
+	/*
+	 * Compare the actual pending value and is_called while holding the same
+	 * buffer lock as nextval.  A relation-lock upgrade here would deadlock
+	 * concurrent transactions that have already called nextval.
+	 */
+	if (advance_only &&
+		(next < seq->last_value ||
+		 (next == seq->last_value && (seq->is_called || !iscalled))))
+	{
+		UnlockReleaseBuffer(buf);
+		sequence_close(seqrel, NoLock);
+		return;
+	}
 
 	/* Set the currval() state only if iscalled = true */
 	if (iscalled)
@@ -1054,6 +1085,13 @@ SetSequence(Oid relid, int64 next, bool iscalled)
 	sequence_close(seqrel, NoLock);
 }
 
+/* Public PG19 API, also used by logical sequence synchronization. */
+void
+SetSequence(Oid relid, int64 next, bool iscalled)
+{
+	do_setval(relid, next, iscalled, false);
+}
+
 /*
  * Implement the 2 arg setval procedure.
  * See SetSequence for discussion.
@@ -1083,6 +1121,13 @@ setval3_oid(PG_FUNCTION_ARGS)
 	SetSequence(relid, next, iscalled);
 
 	PG_RETURN_INT64(next);
+}
+
+/* Atomic monotonic counterpart of setval, for extension-managed counters. */
+void
+SetSequenceValueAtLeast(Oid relid, int64 next, bool iscalled)
+{
+	do_setval(relid, next, iscalled, true);
 }
 
 

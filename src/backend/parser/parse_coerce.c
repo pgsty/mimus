@@ -15,6 +15,10 @@
 #include "postgres.h"
 
 #include "access/htup_details.h"
+#include "access/transam.h"
+#include "catalog/dependency.h"
+#include "commands/extension.h"
+#include "postmaster/protocol_extension.h"
 #include "catalog/pg_cast.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_inherits.h"
@@ -52,6 +56,12 @@ static Node *coerce_record_to_complex(ParseState *pstate, Node *node,
 									  int location);
 static bool is_complex_array(Oid typid);
 static bool typeIsOfTypedTable(Oid reltypeId, Oid reloftypeId);
+
+static CoercionPathType lookup_coercion_pathway(Oid targetTypeId, Oid sourceTypeId,
+												CoercionContext ccontext, CoercionForm *display,
+												Oid *funcid);
+
+allow_dialect_cast_hook_type allow_dialect_cast_hook = NULL;
 
 
 /*
@@ -411,8 +421,8 @@ coerce_type(ParseState *pstate, Node *node,
 		}
 		return result;
 	}
-	pathtype = find_coercion_pathway(targetTypeId, inputTypeId, ccontext,
-									 &funcId);
+	pathtype = lookup_coercion_pathway(targetTypeId, inputTypeId, ccontext,
+									   &cformat, &funcId);
 	if (pathtype != COERCION_PATH_NONE)
 	{
 		Oid			baseTypeId;
@@ -3011,6 +3021,59 @@ IsPreferredType(TYPCATEGORY category, Oid type)
 }
 
 
+/* Keep extension-owned catalog objects and their dependencies intact on
+ * upgrade. Only the MySQL protocol gets its extra paths between core types. */
+static bool
+is_mysql_native_type_cast(Form_pg_cast cast)
+{
+	Oid			extoid;
+
+	if (cast->oid < FirstNormalObjectId || cast->castsource >= FirstNormalObjectId ||
+		cast->casttarget >= FirstNormalObjectId)
+		return false;
+	extoid = get_extension_oid("pg_mysql", true);
+	return OidIsValid(extoid) && getExtensionOfObject(CastRelationId, cast->oid) == extoid;
+}
+
+/* Return a pinned tuple, with the same ownership contract as SearchSysCache. */
+static HeapTuple
+lookup_session_cast(Oid source, Oid target)
+{
+	HeapTuple	tuple = SearchSysCache2(CASTSOURCETARGET,
+									ObjectIdGetDatum(source), ObjectIdGetDatum(target));
+
+	if (HeapTupleIsValid(tuple) &&
+		!(MyProtocolExtension && strcmp(MyProtocolExtension->name, "mysql") == 0) &&
+		is_mysql_native_type_cast((Form_pg_cast) GETSTRUCT(tuple)) &&
+		!(creating_extension && CurrentExtensionObject == get_extension_oid("pg_mysql", true)))
+	{
+		ReleaseSysCache(tuple);
+		return NULL;
+	}
+	return tuple;
+}
+
+/* A stored MySQL coercion must deparse as its function: restoring SQL over
+ * the PostgreSQL protocol must preserve the original expression semantics. */
+bool
+is_mysql_cast_function(Oid source, Oid target, Oid funcid)
+{
+	HeapTuple	tuple;
+	bool		result;
+
+	if (funcid < FirstNormalObjectId || source >= FirstNormalObjectId ||
+		target >= FirstNormalObjectId)
+		return false;
+	tuple = SearchSysCache2(CASTSOURCETARGET, ObjectIdGetDatum(source),
+							ObjectIdGetDatum(target));
+	if (!HeapTupleIsValid(tuple))
+		return false;
+	result = ((Form_pg_cast) GETSTRUCT(tuple))->castfunc == funcid &&
+		is_mysql_native_type_cast((Form_pg_cast) GETSTRUCT(tuple));
+	ReleaseSysCache(tuple);
+	return result;
+}
+
 /*
  * IsBinaryCoercible()
  *		Check if srctype is binary-coercible to targettype.
@@ -3112,9 +3175,7 @@ IsBinaryCoercibleWithCast(Oid srctype, Oid targettype,
 			return true;
 
 	/* Else look in pg_cast */
-	tuple = SearchSysCache2(CASTSOURCETARGET,
-							ObjectIdGetDatum(srctype),
-							ObjectIdGetDatum(targettype));
+	tuple = lookup_session_cast(srctype, targettype);
 	if (!HeapTupleIsValid(tuple))
 		return false;			/* no cast */
 	castForm = (Form_pg_cast) GETSTRUCT(tuple);
@@ -3162,6 +3223,14 @@ find_coercion_pathway(Oid targetTypeId, Oid sourceTypeId,
 					  CoercionContext ccontext,
 					  Oid *funcid)
 {
+	return lookup_coercion_pathway(targetTypeId, sourceTypeId, ccontext,
+								   NULL, funcid);
+}
+
+static CoercionPathType
+lookup_coercion_pathway(Oid targetTypeId, Oid sourceTypeId,
+						CoercionContext ccontext, CoercionForm *display, Oid *funcid)
+{
 	CoercionPathType result = COERCION_PATH_NONE;
 	HeapTuple	tuple;
 
@@ -3182,9 +3251,7 @@ find_coercion_pathway(Oid targetTypeId, Oid sourceTypeId,
 		return COERCION_PATH_NONE;
 
 	/* Look in pg_cast */
-	tuple = SearchSysCache2(CASTSOURCETARGET,
-							ObjectIdGetDatum(sourceTypeId),
-							ObjectIdGetDatum(targetTypeId));
+	tuple = lookup_session_cast(sourceTypeId, targetTypeId);
 
 	if (HeapTupleIsValid(tuple))
 	{
@@ -3211,6 +3278,14 @@ find_coercion_pathway(Oid targetTypeId, Oid sourceTypeId,
 		}
 
 		/* Rely on ordering of enum for correct behavior here */
+		if (ccontext < castcontext && allow_dialect_cast_hook &&
+			allow_dialect_cast_hook(sourceTypeId, targetTypeId, ccontext))
+		{
+			/* pg_dump must emit a cast a native session can reparse. */
+			if (display && *display == COERCE_IMPLICIT_CAST)
+				*display = COERCE_EXPLICIT_CAST;
+			castcontext = ccontext;
+		}
 		if (ccontext >= castcontext)
 		{
 			switch (castForm->castmethod)
@@ -3259,10 +3334,8 @@ find_coercion_pathway(Oid targetTypeId, Oid sourceTypeId,
 				CoercionPathType elempathtype;
 				Oid			elemfuncid;
 
-				elempathtype = find_coercion_pathway(targetElem,
-													 sourceElem,
-													 ccontext,
-													 &elemfuncid);
+				elempathtype = lookup_coercion_pathway(targetElem, sourceElem,
+														 ccontext, display, &elemfuncid);
 				if (elempathtype != COERCION_PATH_NONE)
 				{
 					result = COERCION_PATH_ARRAYCOERCE;
@@ -3349,9 +3422,7 @@ find_typmod_coercion_function(Oid typeId,
 	ReleaseSysCache(targetType);
 
 	/* Look in pg_cast */
-	tuple = SearchSysCache2(CASTSOURCETARGET,
-							ObjectIdGetDatum(typeId),
-							ObjectIdGetDatum(typeId));
+	tuple = lookup_session_cast(typeId, typeId);
 
 	if (HeapTupleIsValid(tuple))
 	{

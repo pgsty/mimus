@@ -7,6 +7,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *
  * IDENTIFICATION
@@ -7123,6 +7125,7 @@ make_modifytable(PlannerInfo *root, Plan *subplan,
 	{
 		node->onConflictAction = ONCONFLICT_NONE;
 		node->onConflictLockStrength = LCS_NONE;
+		node->onConflictIgnore = root->parse->ignoreFailure;
 		node->onConflictSet = NIL;
 		node->onConflictCols = NIL;
 		node->onConflictWhere = NULL;
@@ -7133,6 +7136,9 @@ make_modifytable(PlannerInfo *root, Plan *subplan,
 	else
 	{
 		node->onConflictAction = onconflict->action;
+		node->onConflictAll = onconflict->allIndexes;
+		node->onConflictReplace = onconflict->replace;
+		node->onConflictIgnore = onconflict->ignoreFailure;
 
 		/* Lock strength for ON CONFLICT DO SELECT [FOR UPDATE/SHARE] */
 		node->onConflictLockStrength = onconflict->lockStrength;

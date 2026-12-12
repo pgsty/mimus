@@ -16,6 +16,7 @@
  *
  * Copyright (c) 2000-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Portions Copyright (c) 2019-2026, Halo Tech Co.,Ltd.
  * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  * Written by Peter Eisentraut <peter_e@gmx.net>.
  *
@@ -43,6 +44,7 @@
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "parser/scansup.h"
+#include "postmaster/protocol_extension.h"
 #include "port/pg_bitutils.h"
 #include "storage/fd.h"
 #include "storage/lwlock.h"
@@ -2551,30 +2553,38 @@ ReportGUCOption(struct config_generic *record)
 	if (record->last_reported == NULL ||
 		strcmp(val, record->last_reported) != 0)
 	{
-		StringInfoData msgbuf;
-		char	   *conv;
-
-		/*
-		 * Skip the report if the value cannot be converted to the client
-		 * encoding.
-		 */
-		conv = pg_server_to_client_noerror(val, strlen(val));
-		if (conv == NULL)
-			ereport(WARNING,
-					(errcode(ERRCODE_UNTRANSLATABLE_CHARACTER),
-					 errmsg("could not report value of parameter \"%s\" to the client",
-							record->name),
-					 errdetail("The value cannot be converted to client encoding \"%s\".",
-							   pg_get_client_encoding_name())));
+		if (MyProtocolExtension)
+		{
+			if (MyProtocolExtension->report_param_status)
+				MyProtocolExtension->report_param_status(record->name, val);
+		}
 		else
 		{
-			pq_beginmessage(&msgbuf, PqMsg_ParameterStatus);
-			pq_sendstring(&msgbuf, record->name);
-			pq_sendbytes(&msgbuf, conv, strlen(conv) + 1);
-			pq_endmessage(&msgbuf);
+			StringInfoData msgbuf;
+			char	   *conv;
 
-			if (conv != val)
-				pfree(conv);
+			/*
+			 * Skip the report if the value cannot be converted to the client
+			 * encoding.
+			 */
+			conv = pg_server_to_client_noerror(val, strlen(val));
+			if (conv == NULL)
+				ereport(WARNING,
+						(errcode(ERRCODE_UNTRANSLATABLE_CHARACTER),
+						 errmsg("could not report value of parameter \"%s\" to the client",
+								record->name),
+						 errdetail("The value cannot be converted to client encoding \"%s\".",
+								   pg_get_client_encoding_name())));
+			else
+			{
+				pq_beginmessage(&msgbuf, PqMsg_ParameterStatus);
+				pq_sendstring(&msgbuf, record->name);
+				pq_sendbytes(&msgbuf, conv, strlen(conv) + 1);
+				pq_endmessage(&msgbuf);
+
+				if (conv != val)
+					pfree(conv);
+			}
 		}
 
 		/*

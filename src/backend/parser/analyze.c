@@ -16,6 +16,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *	src/backend/parser/analyze.c
  *
@@ -572,6 +574,7 @@ transformDeleteStmt(ParseState *pstate, DeleteStmt *stmt)
 	Node	   *qual;
 
 	qry->commandType = CMD_DELETE;
+	qry->ignoreFailure = stmt->ignoreFailure;
 
 	/* process the WITH clause independently of all else */
 	if (stmt->withClause)
@@ -738,6 +741,8 @@ transformInsertStmt(ParseState *pstate, InsertStmt *stmt)
 	targetPerms = ACL_INSERT;
 	if (requiresUpdatePerm)
 		targetPerms |= ACL_UPDATE;
+	if (stmt->onConflictClause && stmt->onConflictClause->replace)
+		targetPerms |= ACL_DELETE;
 	qry->resultRelation = setTargetTable(pstate, stmt->relation,
 										 false, false, targetPerms);
 
@@ -1059,8 +1064,27 @@ transformInsertStmt(ParseState *pstate, InsertStmt *stmt)
 
 	/* Process RETURNING, if any. */
 	if (stmt->returningClause)
+	{
+		AclMode		requiredPerms = perminfo->requiredPerms;
+		Bitmapset  *selectedCols = stmt->returningInternal ?
+			bms_copy(perminfo->selectedCols) : NULL;
+
 		transformReturningClause(pstate, qry, stmt->returningClause,
 								 EXPR_KIND_RETURNING);
+
+		/*
+		 * A dialect may need hidden RETURNING columns for protocol metadata
+		 * such as the generated insert ID.  Preserve all privileges collected
+		 * from the actual statement, but do not require additional SELECT for
+		 * those internal columns.  Copy the bitmap above because RETURNING
+		 * analysis can modify it in place.  Explicit RETURNING keeps its ACLs.
+		 */
+		if (stmt->returningInternal)
+		{
+			perminfo->requiredPerms = requiredPerms;
+			perminfo->selectedCols = selectedCols;
+		}
+	}
 
 	/* done building the range table and jointree */
 	qry->rtable = pstate->p_rtable;
@@ -1278,12 +1302,35 @@ transformOnConflictClause(ParseState *pstate,
 		 */
 		Assert((ParseNamespaceItem *) llast(pstate->p_namespace) == exclNSItem);
 		pstate->p_namespace = list_delete_last(pstate->p_namespace);
+
+		/* MySQL VALUES(col) reads the proposed row, requiring no additional
+		 * SELECT privilege. Remove its permission entry after expression
+		 * analysis: a zero requiredPerms entry violates executor invariants.
+		 * Other RTEs may have been added by subexpressions, so renumber them. */
+		if (onConflictClause->allIndexes)
+		{
+			Index oldindex = exclNSItem->p_rte->perminfoindex;
+
+			pstate->p_rteperminfos = list_delete_ptr(pstate->p_rteperminfos,
+													 exclNSItem->p_perminfo);
+			foreach_node(RangeTblEntry, rte, pstate->p_rtable)
+			{
+				if (rte->perminfoindex == oldindex)
+					rte->perminfoindex = 0;
+				else if (rte->perminfoindex > oldindex)
+					rte->perminfoindex--;
+			}
+			exclNSItem->p_perminfo = NULL;
+		}
 	}
 
 	/* Finally, build ON CONFLICT DO [NOTHING | SELECT | UPDATE] expression */
 	result = makeNode(OnConflictExpr);
 
 	result->action = onConflictClause->action;
+	result->allIndexes = onConflictClause->allIndexes;
+	result->replace = onConflictClause->replace;
+	result->ignoreFailure = onConflictClause->ignoreFailure;
 	result->arbiterElems = arbiterElems;
 	result->arbiterWhere = arbiterWhere;
 	result->constraint = arbiterConstraint;
@@ -2540,6 +2587,7 @@ transformUpdateStmt(ParseState *pstate, UpdateStmt *stmt)
 	Node	   *qual;
 
 	qry->commandType = CMD_UPDATE;
+	qry->ignoreFailure = stmt->ignoreFailure;
 
 	/* process the WITH clause independently of all else */
 	if (stmt->withClause)

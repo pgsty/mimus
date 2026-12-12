@@ -7,12 +7,14 @@
 #include "access/xlog_smgr.h"
 #include "guc_internal.h"
 #include "miscadmin.h"
+#include "postmaster/protocol_extension.h"
 #include "storage/fd.h"
 #include "storage/smgr.h"
 #include "tcop/utility.h"
 #include "utils/conffiles.h"
 #include "utils/guc_tables.h"
 #include "utils/mimus.h"
+#include "utils/pg_locale.h"
 #include "utils/varlena.h"
 
 unsigned
@@ -74,6 +76,15 @@ MimusAvailableFeatures(bool ready)
 		strcmp(RmgrTable[MIMUS_TDE_RMGR_ID].rm_name, "pg_tde") == 0 &&
 		SmgrIsSelected("tde") && (!ready || XLogHasCustomSmgr()))
 		features |= MIMUS_TDE;
+
+	for (int i = 1; i <= NumProtocolExtensions(); i++)
+	{
+		const ProtocolExtensionConfig *protocol = GetProtocolExtension(i);
+
+		if (protocol && strcmp(protocol->name, "mysql") == 0 &&
+			protocol->foreign_key_checks && pg_locale_create_hook && mysql_collation_version_hook)
+			features |= MIMUS_MYSQL;
+	}
 
 	return features;
 }

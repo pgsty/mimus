@@ -5,6 +5,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *
  * IDENTIFICATION
@@ -52,6 +54,7 @@
  */
 
 #include "postgres.h"
+#include "postmaster/protocol_extension.h"
 
 #include "access/htup_details.h"
 #include "access/tableam.h"
@@ -127,6 +130,8 @@ typedef struct ModifyTableContext
 typedef struct UpdateContext
 {
 	bool		crossPartUpdate;	/* was it a cross-partition update? */
+	bool		ignored;		/* skipped by IGNORE conflict precheck? */
+	TupleTableSlot *oldSlot;	/* existing tuple version being updated */
 	TU_UpdateIndexes updateIndexes; /* Which index updates are required? */
 
 	/*
@@ -136,6 +141,35 @@ typedef struct UpdateContext
 	LockTupleMode lockmode;
 } UpdateContext;
 
+
+static bool ExecOnConflictDelete(ModifyTableContext *context,
+								 ResultRelInfo *resultRelInfo,
+								 ItemPointer conflictTid, TupleTableSlot *newslot,
+								 uint64 *deleted, bool *unchanged);
+
+/* Physical equality, independent of a text column's comparison collation. */
+static bool
+conflict_rows_equal(TupleTableSlot *a, TupleTableSlot *b)
+{
+	TupleDesc desc = a->tts_tupleDescriptor;
+
+	slot_getallattrs(a);
+	slot_getallattrs(b);
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (att->attisdropped)
+			continue;
+		if (a->tts_isnull[i] != b->tts_isnull[i])
+			return false;
+		if (!a->tts_isnull[i] &&
+			!datum_image_eq(a->tts_values[i], b->tts_values[i],
+							att->attbyval, att->attlen))
+			return false;
+	}
+	return true;
+}
 
 static void ExecBatchInsert(ModifyTableState *mtstate,
 							ResultRelInfo *resultRelInfo,
@@ -875,6 +909,7 @@ ExecInsert(ModifyTableContext *context,
 	TupleTableSlot *tcs_original_insert_tuple = NULL;
 	ModifyTable *node = (ModifyTable *) mtstate->ps.plan;
 	OnConflictAction onconflict = node->onConflictAction;
+	uint64		conflict_deleted = 0;
 	PartitionTupleRouting *proute = mtstate->mt_partition_tuple_routing;
 	MemoryContext oldContext;
 
@@ -895,6 +930,14 @@ ExecInsert(ModifyTableContext *context,
 
 	ExecMaterializeSlot(slot);
 
+	/* Input scans retain their original snapshot.  Only the write command
+	 * advances, allowing successive input rows to change the same target. */
+	if (node->onConflictAll && mtstate->mt_has_written)
+	{
+		CommandCounterIncrement();
+		estate->es_output_cid = GetCurrentCommandId(true);
+	}
+
 	resultRelationDesc = resultRelInfo->ri_RelationDesc;
 
 	/*
@@ -903,7 +946,8 @@ ExecInsert(ModifyTableContext *context,
 	 */
 	if (resultRelationDesc->rd_rel->relhasindex &&
 		resultRelInfo->ri_IndexRelationDescs == NULL)
-		ExecOpenIndices(resultRelInfo, onconflict != ONCONFLICT_NONE);
+		ExecOpenIndices(resultRelInfo,
+						onconflict != ONCONFLICT_NONE || node->onConflictIgnore);
 
 	/*
 	 * BEFORE ROW INSERT Triggers.
@@ -1150,7 +1194,26 @@ ExecInsert(ModifyTableContext *context,
 										   arbiterIndexes))
 			{
 				/* committed conflict tuple found */
-				if (onconflict == ONCONFLICT_UPDATE)
+				if (node->onConflictReplace)
+				{
+					bool unchanged = false;
+
+					if (!ExecOnConflictDelete(context, resultRelInfo, &conflictTid,
+											  slot, &conflict_deleted, &unchanged))
+						return NULL; /* a BEFORE DELETE trigger suppressed it */
+					if (unchanged)
+					{
+						if (canSetTag)
+							estate->es_processed++;
+						if (MyProtocolExtension && MyProtocolExtension->on_conflict_row)
+							MyProtocolExtension->on_conflict_row(slot, slot, 0);
+						return resultRelInfo->ri_projectReturning ?
+							ExecProcessReturning(context, resultRelInfo, false,
+											 slot, slot, planSlot) : NULL;
+					}
+					goto vlock; /* more than one unique key can delete more rows */
+				}
+				else if (onconflict == ONCONFLICT_UPDATE)
 				{
 					/*
 					 * In case of ON CONFLICT DO UPDATE, execute the UPDATE
@@ -1206,10 +1269,20 @@ ExecInsert(ModifyTableContext *context,
 					Assert(onconflict == ONCONFLICT_NOTHING);
 					ExecCheckTIDVisible(estate, resultRelInfo, &conflictTid,
 										ExecGetReturningSlot(estate, resultRelInfo));
+					if (node->onConflictIgnore)
+						ereport(WARNING,
+								(errcode(ERRCODE_UNIQUE_VIOLATION),
+								 errmsg("Duplicate entry for unique key")));
 					InstrCountTuples2(&mtstate->ps, 1);
 					return NULL;
 				}
 			}
+
+			/* An already-known duplicate is skipped before touching its FK
+			 * parents. Only candidates that will be inserted need key locks. */
+			if (node->onConflictIgnore &&
+				!RI_FKey_check_insert(resultRelationDesc, slot))
+				return NULL;
 
 			/*
 			 * Before we start insertion proper, acquire our "speculative
@@ -1262,6 +1335,9 @@ ExecInsert(ModifyTableContext *context,
 		else
 		{
 			/* insert the tuple normally */
+			if (node->onConflictIgnore &&
+				!RI_FKey_check_insert(resultRelationDesc, slot))
+				return NULL;
 			table_tuple_insert(resultRelationDesc, slot,
 							   estate->es_output_cid,
 							   0, NULL);
@@ -1273,6 +1349,8 @@ ExecInsert(ModifyTableContext *context,
 													   NULL);
 		}
 	}
+
+	mtstate->mt_has_written = true;
 
 	if (canSetTag)
 		(estate->es_processed)++;
@@ -1330,6 +1408,10 @@ ExecInsert(ModifyTableContext *context,
 	 */
 	if (resultRelInfo->ri_WithCheckOptions != NIL)
 		ExecWithCheckOptions(WCO_VIEW_CHECK, resultRelInfo, slot, estate);
+
+	if (node->onConflictAll && MyProtocolExtension &&
+		MyProtocolExtension->on_conflict_row)
+		MyProtocolExtension->on_conflict_row(NULL, slot, conflict_deleted);
 
 	/* Process RETURNING if present */
 	if (resultRelInfo->ri_projectReturning)
@@ -1697,11 +1779,49 @@ ExecDelete(ModifyTableContext *context,
 		 * transaction-snapshot mode transactions.
 		 */
 ldelete:
+		if (!changingPart &&
+			context->mtstate->operation == CMD_DELETE &&
+			((ModifyTable *) context->mtstate->ps.plan)->onConflictIgnore &&
+			tupleid != NULL && ItemPointerIsValid(tupleid) &&
+			resultRelationDesc->trigdesc &&
+			resultRelationDesc->trigdesc->trig_delete_after_row)
+		{
+			TupleTableSlot *lockSlot = ExecGetReturningSlot(estate, resultRelInfo);
+
+			result = table_tuple_lock(resultRelationDesc, tupleid,
+									  estate->es_snapshot, lockSlot,
+									  estate->es_output_cid,
+									  LockTupleExclusive, LockWaitBlock,
+									  0, &context->tmfd);
+			if (result == TM_Ok)
+			{
+				bool		ok;
+
+				if (context->mtstate->mt_has_written)
+				{
+					CommandCounterIncrement();
+					estate->es_output_cid = GetCurrentCommandId(true);
+				}
+				ok = RI_FKey_check_delete(resultRelationDesc, lockSlot);
+				ExecClearTuple(lockSlot);
+				if (!ok)
+					return NULL;
+			}
+			else
+			{
+				ExecClearTuple(lockSlot);
+				if (tmresult)
+					*tmresult = result;
+				goto ldelete_result;
+			}
+		}
+
 		result = ExecDeleteAct(context, resultRelInfo, tupleid, changingPart);
 
 		if (tmresult)
 			*tmresult = result;
 
+ldelete_result:
 		switch (result)
 		{
 			case TM_SelfModified:
@@ -1859,6 +1979,8 @@ ldelete:
 		 * anyway, since the tuple is still visible to other transactions.
 		 */
 	}
+
+	context->mtstate->mt_has_written = true;
 
 	if (canSetTag)
 		(estate->es_processed)++;
@@ -2039,6 +2161,102 @@ ExecCrossPartitionUpdate(ModifyTableContext *context,
 		MemoryContextSwitchTo(oldcxt);
 	}
 
+	if (((ModifyTable *) mtstate->ps.plan)->onConflictIgnore &&
+		mtstate->operation == CMD_UPDATE &&
+		tupleid != NULL && ItemPointerIsValid(tupleid) &&
+		updateCxt->oldSlot != NULL)
+	{
+		TupleTableSlot *lockSlot = ExecGetReturningSlot(estate, resultRelInfo);
+		TM_Result	lockRes;
+
+		lockRes = table_tuple_lock(resultRelInfo->ri_RelationDesc, tupleid,
+								   estate->es_snapshot, lockSlot,
+								   estate->es_output_cid,
+								   LockTupleExclusive, LockWaitBlock,
+								   0, &context->tmfd);
+		ExecClearTuple(lockSlot);
+		if (lockRes == TM_Ok)
+		{
+			ResultRelInfo *rootRelInfo = mtstate->rootResultRelInfo;
+			TupleTableSlot *rootSlot = slot;
+			TupleTableSlot *oldRootSlot = updateCxt->oldSlot;
+			TupleTableSlot *freeOldRoot = NULL;
+			ResultRelInfo *partrel;
+			TupleConversionMap *map;
+			TupleTableSlot *dstSlot;
+			TupleTableSlot *checkSlot;
+			ItemPointerData conflictTid;
+			ItemPointerData invalidItemPtr;
+
+			tupconv_map = ExecGetChildToRootMap(resultRelInfo);
+			if (tupconv_map != NULL)
+			{
+				rootSlot = execute_attr_map_slot(tupconv_map->attrMap,
+												 slot,
+												 mtstate->mt_root_tuple_slot);
+				freeOldRoot = MakeSingleTupleTableSlot(RelationGetDescr(rootRelInfo->ri_RelationDesc),
+													   &TTSOpsVirtual);
+				oldRootSlot = execute_attr_map_slot(tupconv_map->attrMap,
+													updateCxt->oldSlot,
+													freeOldRoot);
+			}
+
+			partrel = ExecFindPartition(mtstate, rootRelInfo,
+										mtstate->mt_partition_tuple_routing,
+										rootSlot, estate);
+			map = ExecGetRootToChildMap(partrel, estate);
+			dstSlot = map ? execute_attr_map_slot(map->attrMap, rootSlot,
+												  partrel->ri_PartitionTupleSlot) : rootSlot;
+			checkSlot = ExecGetReturningSlot(estate, partrel);
+			ExecCopySlot(checkSlot, dstSlot);
+			checkSlot->tts_tableOid = RelationGetRelid(partrel->ri_RelationDesc);
+			if (partrel->ri_RelationDesc->rd_att->constr &&
+				partrel->ri_RelationDesc->rd_att->constr->has_generated_stored)
+				ExecComputeStoredGenerated(partrel, estate, checkSlot, CMD_INSERT);
+			if (partrel->ri_WithCheckOptions != NIL)
+				ExecWithCheckOptions(WCO_RLS_UPDATE_CHECK, partrel, checkSlot, estate);
+			if (partrel->ri_RelationDesc->rd_att->constr)
+				ExecConstraints(partrel, checkSlot, estate);
+			if (partrel->ri_RelationDesc->rd_rel->relhasindex &&
+				partrel->ri_IndexRelationDescs == NULL)
+				ExecOpenIndices(partrel, true);
+
+			ItemPointerSetInvalid(&invalidItemPtr);
+			if (partrel->ri_NumIndices > 0 &&
+				!ExecCheckIndexConstraints(partrel, checkSlot, estate,
+										   &conflictTid, &invalidItemPtr, NIL))
+			{
+				ereport(WARNING,
+						(errcode(ERRCODE_UNIQUE_VIOLATION),
+						 errmsg("Duplicate entry for unique key")));
+				ExecClearTuple(checkSlot);
+				if (freeOldRoot)
+					ExecDropSingleTupleTableSlot(freeOldRoot);
+				updateCxt->ignored = true;
+				return true;
+			}
+
+			if (mtstate->mt_has_written)
+			{
+				CommandCounterIncrement();
+				estate->es_output_cid = GetCurrentCommandId(true);
+			}
+			if (!RI_FKey_check_insert(partrel->ri_RelationDesc, checkSlot) ||
+				!RI_FKey_check_update(rootRelInfo->ri_RelationDesc,
+									  oldRootSlot, rootSlot))
+			{
+				ExecClearTuple(checkSlot);
+				if (freeOldRoot)
+					ExecDropSingleTupleTableSlot(freeOldRoot);
+				updateCxt->ignored = true;
+				return true;
+			}
+			ExecClearTuple(checkSlot);
+			if (freeOldRoot)
+				ExecDropSingleTupleTableSlot(freeOldRoot);
+		}
+	}
+
 	/*
 	 * Row movement, part 1.  Delete the tuple, but skip RETURNING processing.
 	 * We want to return rows from INSERT.
@@ -2149,7 +2367,8 @@ ExecUpdatePrologue(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 	 */
 	if (resultRelationDesc->rd_rel->relhasindex &&
 		resultRelInfo->ri_IndexRelationDescs == NULL)
-		ExecOpenIndices(resultRelInfo, false);
+		ExecOpenIndices(resultRelInfo,
+						((ModifyTable *) context->mtstate->ps.plan)->onConflictIgnore);
 
 	/* BEFORE ROW UPDATE triggers */
 	if (resultRelInfo->ri_TrigDesc &&
@@ -2281,6 +2500,9 @@ lreplace:
 									 &inserted_tuple,
 									 &insert_destrel))
 		{
+			if (updateCxt->ignored)
+				return TM_Ok;
+
 			/* success! */
 			updateCxt->crossPartUpdate = true;
 
@@ -2333,6 +2555,51 @@ lreplace:
 	 */
 	if (resultRelationDesc->rd_att->constr)
 		ExecConstraints(resultRelInfo, slot, estate);
+
+	if (((ModifyTable *) context->mtstate->ps.plan)->onConflictIgnore &&
+		tupleid != NULL && ItemPointerIsValid(tupleid) &&
+		updateCxt->oldSlot != NULL)
+	{
+		ItemPointerData conflictTid;
+
+		if (context->mtstate->operation != CMD_INSERT)
+		{
+			TupleTableSlot *lockSlot = ExecGetReturningSlot(estate, resultRelInfo);
+
+			updateCxt->lockmode = ExecUpdateLockMode(estate, resultRelInfo);
+			result = table_tuple_lock(resultRelationDesc, tupleid,
+									  estate->es_snapshot, lockSlot,
+									  estate->es_output_cid,
+									  updateCxt->lockmode, LockWaitBlock,
+									  0, &context->tmfd);
+			ExecClearTuple(lockSlot);
+			if (result != TM_Ok)
+				return result;
+		}
+
+		if (resultRelInfo->ri_NumIndices > 0 &&
+			!ExecCheckIndexConstraints(resultRelInfo, slot, estate,
+									   &conflictTid, tupleid, NIL))
+		{
+			ereport(WARNING,
+					(errcode(ERRCODE_UNIQUE_VIOLATION),
+					 errmsg("Duplicate entry for unique key")));
+			updateCxt->ignored = true;
+			return TM_Ok;
+		}
+
+		if (context->mtstate->mt_has_written)
+		{
+			CommandCounterIncrement();
+			estate->es_output_cid = GetCurrentCommandId(true);
+		}
+		if (!RI_FKey_check_update(resultRelationDesc,
+								  updateCxt->oldSlot, slot))
+		{
+			updateCxt->ignored = true;
+			return TM_Ok;
+		}
+	}
 
 	/*
 	 * replace the heap tuple
@@ -2590,9 +2857,13 @@ ExecUpdate(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 		 * to do them again.)
 		 */
 redo_act:
+		updateCxt.oldSlot = oldSlot;
 		lockedtid = *tupleid;
 		result = ExecUpdateAct(context, resultRelInfo, tupleid, oldtuple, slot,
 							   canSetTag, &updateCxt);
+
+		if (updateCxt.ignored)
+			return NULL;
 
 		/*
 		 * If ExecUpdateAct reports that a cross-partition update was done,
@@ -2751,11 +3022,17 @@ redo_act:
 		}
 	}
 
+	context->mtstate->mt_has_written = true;
+
 	if (canSetTag)
 		(estate->es_processed)++;
 
 	ExecUpdateEpilogue(context, &updateCxt, resultRelInfo, tupleid, oldtuple,
 					   slot);
+
+	if (((ModifyTable *) context->mtstate->ps.plan)->onConflictAll &&
+		MyProtocolExtension && MyProtocolExtension->on_conflict_row)
+		MyProtocolExtension->on_conflict_row(oldSlot, slot, 0);
 
 	/* Process RETURNING if present */
 	if (resultRelInfo->ri_projectReturning)
@@ -2763,6 +3040,78 @@ redo_act:
 									oldSlot, slot, context->planSlot);
 
 	return NULL;
+}
+
+/* Delete exactly the version found by the unique-index probe.  Concurrent
+ * changes restart the probe instead of deleting a no-longer-conflicting row. */
+static bool
+ExecOnConflictDelete(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
+					 ItemPointer conflictTid, TupleTableSlot *newslot,
+					 uint64 *deleted, bool *unchanged)
+{
+	EState *estate = context->estate;
+	Relation rel = resultRelInfo->ri_RelationDesc;
+	TupleTableSlot *existing = ExecGetReturningSlot(estate, resultRelInfo);
+	TM_FailureData tmfd;
+	TM_Result result;
+	bool tupleDeleted = false;
+	int unique_indexes = 0;
+
+	result = table_tuple_lock(rel, conflictTid, estate->es_snapshot, existing,
+							  estate->es_output_cid, LockTupleExclusive,
+							  LockWaitBlock, 0, &tmfd);
+	if (result == TM_Updated || result == TM_Deleted)
+	{
+		if (IsolationUsesXactSnapshot())
+			ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+						 errmsg("could not serialize access due to concurrent update")));
+		ExecClearTuple(existing);
+		return true;
+	}
+	if (result != TM_Ok)
+		elog(ERROR, "unexpected tuple lock status during conflict deletion: %u", result);
+	ExecCheckTupleVisible(estate, rel, existing);
+	if (resultRelInfo->ri_WithCheckOptions != NIL)
+	{
+		ExecWithCheckOptions(WCO_RLS_CONFLICT_CHECK, resultRelInfo, existing, estate);
+		ExecWithCheckOptions(WCO_VIEW_CONFLICT_CHECK, resultRelInfo, existing, estate);
+	}
+	CheckCmdReplicaIdentity(rel, CMD_DELETE);
+
+	for (int i = 0; i < resultRelInfo->ri_NumIndices; i++)
+		if (resultRelInfo->ri_IndexRelationDescs[i]->rd_index->indisunique)
+			unique_indexes++;
+	if (*deleted == 0 && unique_indexes == 1 &&
+		(!rel->trigdesc || (!rel->trigdesc->trig_delete_before_row &&
+						   !rel->trigdesc->trig_delete_after_row)) &&
+		conflict_rows_equal(existing, newslot))
+	{
+		/* A physical no-op is still a MySQL INSERT event. The locked heap
+		 * slot supplies the real TID needed by queued row triggers. */
+		ExecARInsertTriggers(estate, resultRelInfo, existing, NIL,
+							 context->mtstate->mt_transition_capture);
+		if (resultRelInfo->ri_WithCheckOptions != NIL)
+			ExecWithCheckOptions(WCO_VIEW_CHECK, resultRelInfo, existing, estate);
+		*unchanged = true;
+		ExecClearTuple(existing);
+		return true;
+	}
+	ExecClearTuple(existing);
+
+	/* Run DELETE actions before insertion: NO ACTION, CASCADE, and user
+	 * AFTER DELETE triggers must observe the row's actual absence. */
+	AfterTriggerBeginQuery();
+	ExecDelete(context, resultRelInfo, conflictTid, NULL, false, false, false,
+			   &result, &tupleDeleted, NULL);
+	AfterTriggerEndQuery(estate);
+	if (tupleDeleted)
+	{
+		(*deleted)++;
+		context->mtstate->mt_has_written = true;
+		CommandCounterIncrement();
+		estate->es_output_cid = GetCurrentCommandId(true);
+	}
+	return tupleDeleted;
 }
 
 /*

@@ -31,6 +31,11 @@ typedef enum CoercionPathType
 } CoercionPathType;
 
 
+/* A dialect can admit an existing pg_cast conversion in this backend. */
+typedef bool (*allow_dialect_cast_hook_type) (Oid source, Oid target,
+											 CoercionContext context);
+extern PGDLLIMPORT allow_dialect_cast_hook_type allow_dialect_cast_hook;
+
 extern bool IsBinaryCoercible(Oid srctype, Oid targettype);
 extern bool IsBinaryCoercibleWithCast(Oid srctype, Oid targettype,
 									  Oid *castoid);
@@ -95,6 +100,7 @@ extern char *check_valid_internal_signature(Oid ret_type,
 											const Oid *declared_arg_types,
 											int nargs);
 
+extern bool is_mysql_cast_function(Oid source, Oid target, Oid funcid);
 extern CoercionPathType find_coercion_pathway(Oid targetTypeId,
 											  Oid sourceTypeId,
 											  CoercionContext ccontext,

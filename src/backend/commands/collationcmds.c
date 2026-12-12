@@ -5,6 +5,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *
  * IDENTIFICATION
@@ -465,7 +467,9 @@ AlterCollation(AlterCollationStmt *stmt)
 	else
 		datum = SysCacheGetAttrNotNull(COLLOID, tup, Anum_pg_collation_colllocale);
 
-	newversion = get_collation_actual_version(collForm->collprovider,
+	newversion = get_mysql_collation_kind(collOid) != MYSQL_COLLATION_NONE ?
+		pstrdup(get_mysql_collation_version(collOid, NULL)) :
+		get_collation_actual_version(collForm->collprovider,
 											  TextDatumGetCString(datum));
 
 	/* cannot change from NULL to non-NULL or vice versa */
@@ -571,7 +575,9 @@ pg_collation_actual_version(PG_FUNCTION_ARGS)
 		ReleaseSysCache(colltp);
 	}
 
-	version = get_collation_actual_version(provider, locale);
+	version = get_mysql_collation_kind(collid) != MYSQL_COLLATION_NONE ?
+		pstrdup(get_mysql_collation_version(collid, NULL)) :
+		get_collation_actual_version(provider, locale);
 	if (version)
 		PG_RETURN_TEXT_P(cstring_to_text(version));
 	else

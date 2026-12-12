@@ -6,6 +6,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  * IDENTIFICATION
  *	  src/backend/tcop/dest.c
@@ -40,6 +42,7 @@
 #include "executor/tstoreReceiver.h"
 #include "libpq/libpq.h"
 #include "libpq/pqformat.h"
+#include "postmaster/protocol_extension.h"
 
 
 /* ----------------
@@ -117,6 +120,11 @@ CreateDestReceiver(CommandDest dest)
 	 * receiver would be a bug (which gets easier to catch this way).
 	 */
 
+	if (MyProtocolExtension && MyProtocolExtension->create_dest_receiver &&
+		(dest == DestRemote || dest == DestRemoteExecute ||
+		 dest == DestRemoteSimple))
+		return MyProtocolExtension->create_dest_receiver(dest);
+
 	switch (dest)
 	{
 		case DestRemote:
@@ -172,6 +180,13 @@ EndCommandExtended(const QueryCompletion *qc, CommandDest dest,
 {
 	char		completionTag[COMPLETION_TAG_BUFSIZE];
 	Size		len;
+
+	if (MyProtocolExtension)
+	{
+		if (MyProtocolExtension->end_command)
+			MyProtocolExtension->end_command(qc, dest);
+		return;
+	}
 
 	switch (dest)
 	{
@@ -229,6 +244,13 @@ EndReplicationCommand(const char *commandTag)
 void
 NullCommand(CommandDest dest)
 {
+	if (MyProtocolExtension)
+	{
+		if (MyProtocolExtension->null_command)
+			MyProtocolExtension->null_command(dest);
+		return;
+	}
+
 	switch (dest)
 	{
 		case DestRemote:
@@ -267,6 +289,13 @@ NullCommand(CommandDest dest)
 void
 ReadyForQuery(CommandDest dest)
 {
+	if (MyProtocolExtension)
+	{
+		if (MyProtocolExtension->send_ready_for_query)
+			MyProtocolExtension->send_ready_for_query(dest);
+		return;
+	}
+
 	switch (dest)
 	{
 		case DestRemote:

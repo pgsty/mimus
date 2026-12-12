@@ -25,3 +25,8 @@ pgEdge Spock (logical replication)
 Copyright (c) 2021-2025, pgEdge, Inc.
 Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
 Portions Copyright (c) 1994, The Regents of the University of California
+
+OpenHalo (MySQL kernel support)
+-------------------------------
+Portions Copyright (c) 2026, PGSTY PTE. LTD.
+Portions Copyright (c) 2019-2026, Halo Tech Co.,Ltd.

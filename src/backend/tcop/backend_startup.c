@@ -5,6 +5,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *
  * IDENTIFICATION
@@ -25,8 +27,10 @@
 #include "libpq/libpq-be.h"
 #include "libpq/pqformat.h"
 #include "libpq/pqsignal.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "postmaster/postmaster.h"
+#include "postmaster/protocol_extension.h"
 #include "replication/walsender.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
@@ -191,6 +195,9 @@ BackendInitialize(ClientSocket *client_sock, CAC_state cac)
 	port = MyProcPort = pq_init(client_sock);
 	MemoryContextSwitchTo(oldcontext);
 
+	/* Is this connection served by a protocol extension? */
+	MyProtocolExtension = GetProtocolExtension(client_sock->protocol_id);
+
 	whereToSendOutput = DestRemote; /* now safe to ereport to client */
 
 	/* set these to empty in case they are needed before we set them up */
@@ -298,15 +305,44 @@ BackendInitialize(ClientSocket *client_sock, CAC_state cac)
 	RegisterTimeout(STARTUP_PACKET_TIMEOUT, StartupPacketTimeoutHandler);
 	enable_timeout_after(STARTUP_PACKET_TIMEOUT, AuthenticationTimeout * 1000);
 
-	/* Handle direct SSL handshake */
-	status = ProcessSSLStartup(port);
+	if (MyProtocolExtension)
+	{
+		/* The protocol extension performs its own handshake */
+		status = MyProtocolExtension->start(port);
 
-	/*
-	 * Receive the startup packet, which may be a cancel request, in which
-	 * case it is delayed for later dispatch.
-	 */
-	if (status == STATUS_OK)
-		status = ProcessStartupPacket(port, &cancel_req);
+		/* Do what ProcessStartupPacket() does after a valid startup packet */
+		if (status == STATUS_OK)
+		{
+			size_t		dblen;
+			size_t		userlen;
+
+			if (port->database_name == NULL || port->database_name[0] == '\0' ||
+				port->user_name == NULL || port->user_name[0] == '\0')
+				ereport(FATAL,
+						(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+						 errmsg("no PostgreSQL user name or database name specified")));
+			dblen = strlen(port->database_name);
+			if (dblen >= NAMEDATALEN)
+				port->database_name[pg_encoding_mbcliplen(PG_UTF8, port->database_name,
+														  (int) dblen, NAMEDATALEN - 1)] = '\0';
+			userlen = strlen(port->user_name);
+			if (userlen >= NAMEDATALEN)
+				port->user_name[pg_encoding_mbcliplen(PG_UTF8, port->user_name,
+													  (int) userlen, NAMEDATALEN - 1)] = '\0';
+			Assert(MyBackendType == B_BACKEND || MyBackendType == B_DEAD_END_BACKEND);
+		}
+	}
+	else
+	{
+		/* Handle direct SSL handshake before the native startup packet. */
+		status = ProcessSSLStartup(port);
+
+		/*
+		 * Receive the startup packet; cancel requests are dispatched later.
+		 */
+		if (status == STATUS_OK)
+			status = ProcessStartupPacket(port, &cancel_req);
+	}
 
 	/*
 	 * If we're going to reject the connection due to database state, say so
