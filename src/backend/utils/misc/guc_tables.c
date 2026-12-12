@@ -11,6 +11,8 @@
  *
  *
  * Copyright (c) 2000-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  * Written by Peter Eisentraut <peter_e@gmx.net>.
  *
  * IDENTIFICATION
@@ -98,6 +100,7 @@
 #include "utils/bytea.h"
 #include "utils/float.h"
 #include "utils/guc_hooks.h"
+#include "utils/mimus.h"
 #include "utils/guc_tables.h"
 #include "utils/inval.h"
 #include "utils/memutils.h"
@@ -621,6 +624,7 @@ static char *client_encoding_string;
 static char *datestyle_string;
 static char *server_encoding_string;
 static char *server_version_string;
+static char *mimus_required_features_string;
 static int	server_version_num;
 static char *debug_io_direct_string;
 static char *restrict_nonsystem_relation_kind_string;

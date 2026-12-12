@@ -15,6 +15,8 @@
  *
  *
  * Copyright (c) 2000-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  * Written by Peter Eisentraut <peter_e@gmx.net>.
  *
  * IDENTIFICATION
@@ -51,6 +53,7 @@
 #include "utils/conffiles.h"
 #include "utils/guc_tables.h"
 #include "utils/memutils.h"
+#include "utils/mimus.h"
 #include "utils/timestamp.h"
 
 
@@ -237,6 +240,8 @@ static int	GUCNestLevel = 0;	/* 1 when in main transaction */
 static int	guc_var_compare(const void *a, const void *b);
 static uint32 guc_name_hash(const void *key, Size keysize);
 static int	guc_name_match(const void *key1, const void *key2, Size keysize);
+static void update_auto_conf(AlterSystemStmt *stmt, const char *value,
+							 unsigned add_features, bool startup);
 static void InitializeGUCOptionsFromEnvironment(void);
 static void InitializeOneGUCOption(struct config_generic *gconf);
 static void RemoveGUCFromLists(struct config_generic *gconf);
@@ -4517,7 +4522,7 @@ replace_auto_config_value(ConfigVariable **head_p, ConfigVariable **tail_p,
  *
  * Read the old PG_AUTOCONF_FILENAME file, merge in the new variable value,
  * and write out an updated file.  If the command is ALTER SYSTEM RESET ALL,
- * we can skip reading the old file and just write an empty file.
+ * retain only the cluster startup requirement.
  *
  * An LWLock is used to serialize updates of the configuration file.
  *
@@ -4530,11 +4535,6 @@ AlterSystemSetConfigFile(AlterSystemStmt *altersysstmt)
 	char	   *name;
 	char	   *value;
 	bool		resetall = false;
-	ConfigVariable *head = NULL;
-	ConfigVariable *tail = NULL;
-	volatile int Tmpfd;
-	char		AutoConfFileName[MAXPGPATH];
-	char		AutoConfTmpFileName[MAXPGPATH];
 
 	/*
 	 * Extract statement arguments
@@ -4663,60 +4663,44 @@ AlterSystemSetConfigFile(AlterSystemStmt *altersysstmt)
 					 errmsg("parameter value for ALTER SYSTEM must not contain a newline")));
 	}
 
-	/*
-	 * PG_AUTOCONF_FILENAME and its corresponding temporary file are always in
-	 * the data directory, so we can reference them by simple relative paths.
-	 */
-	snprintf(AutoConfFileName, sizeof(AutoConfFileName), "%s",
-			 PG_AUTOCONF_FILENAME);
-	snprintf(AutoConfTmpFileName, sizeof(AutoConfTmpFileName), "%s.%s",
-			 AutoConfFileName,
-			 "tmp");
+	update_auto_conf(altersysstmt, value, 0, false);
+}
+
+/* Startup holds the data-directory lock before shared memory is available. */
+void
+MimusRequireFeatures(unsigned features, bool startup)
+{
+	update_auto_conf(NULL, NULL, features, startup);
+}
+
+static void
+update_auto_conf(AlterSystemStmt *stmt, const char *value,
+				 unsigned add_features, bool startup)
+{
+	const char *name = stmt ? stmt->setstmt->name : NULL;
+	bool		resetall = stmt && name == NULL;
+	bool		saved_fsync = enableFsync;
+	const char *marker;
+	ConfigVariable *head = NULL;
+	ConfigVariable *tail = NULL;
+	volatile int Tmpfd;
+	const char *AutoConfFileName = PG_AUTOCONF_FILENAME;
+	const char *AutoConfTmpFileName = PG_AUTOCONF_FILENAME ".tmp";
 
 	/*
 	 * Only one backend is allowed to operate on PG_AUTOCONF_FILENAME at a
 	 * time.  Use AutoFileLock to ensure that.  We must hold the lock while
 	 * reading the old file contents.
 	 */
-	LWLockAcquire(AutoFileLock, LW_EXCLUSIVE);
+	if (!startup)
+		LWLockAcquire(AutoFileLock, LW_EXCLUSIVE);
 
-	/*
-	 * If we're going to reset everything, then no need to open or parse the
-	 * old file.  We'll just write out an empty list.
-	 */
-	if (!resetall)
-	{
-		struct stat st;
-
-		if (stat(AutoConfFileName, &st) == 0)
-		{
-			/* open old file PG_AUTOCONF_FILENAME */
-			FILE	   *infile;
-
-			infile = AllocateFile(AutoConfFileName, "r");
-			if (infile == NULL)
-				ereport(ERROR,
-						(errcode_for_file_access(),
-						 errmsg("could not open file \"%s\": %m",
-								AutoConfFileName)));
-
-			/* parse it */
-			if (!ParseConfigFp(infile, AutoConfFileName, CONF_FILE_START_DEPTH,
-							   LOG, &head, &tail))
-				ereport(ERROR,
-						(errcode(ERRCODE_CONFIG_FILE_ERROR),
-						 errmsg("could not parse contents of file \"%s\"",
-								AutoConfFileName)));
-
-			FreeFile(infile);
-		}
-
-		/*
-		 * Now, replace any existing entry with the new value, or add it if
-		 * not present.
-		 */
+	marker = MimusReadAutoConf(&head, &tail, resetall,
+							  stmt && !resetall ? NULL : &add_features);
+	if (stmt && !resetall)
 		replace_auto_config_value(&head, &tail, name, value);
-	}
+	else if (marker)
+		replace_auto_config_value(&head, &tail, MIMUS_FEATURE_GUC, marker);
 
 	/*
 	 * Invoke the post-alter hook for setting this GUC variable.  GUCs
@@ -4730,10 +4714,11 @@ AlterSystemSetConfigFile(AlterSystemStmt *altersysstmt)
 	 * transactional.  If the hook aborts our transaction, it will be cleaner
 	 * to do so before we touch any files.
 	 */
-	InvokeObjectPostAlterHookArgStr(ParameterAclRelationId, name,
-									ACL_ALTER_SYSTEM,
-									altersysstmt->setstmt->kind,
-									false);
+	if (stmt)
+		InvokeObjectPostAlterHookArgStr(ParameterAclRelationId, name,
+										ACL_ALTER_SYSTEM,
+										stmt->setstmt->kind,
+										false);
 
 	/*
 	 * To ensure crash safety, first write the new file data to a temp file,
@@ -4756,11 +4741,21 @@ AlterSystemSetConfigFile(AlterSystemStmt *altersysstmt)
 	 */
 	PG_TRY();
 	{
+		/* Rewrites carrying a startup requirement must survive a crash. */
+		if (marker)
+			enableFsync = true;
+
 		/* Write and sync the new contents to the temporary file */
 		write_auto_conf_file(Tmpfd, AutoConfTmpFileName, head);
 
 		/* Close before renaming; may be required on some platforms */
-		close(Tmpfd);
+		if (close(Tmpfd) != 0 && marker)
+		{
+			Tmpfd = -1;
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not close file \"%s\": %m", AutoConfTmpFileName)));
+		}
 		Tmpfd = -1;
 
 		/*
@@ -4779,13 +4774,16 @@ AlterSystemSetConfigFile(AlterSystemStmt *altersysstmt)
 		/* Unlink, but ignore any error */
 		(void) unlink(AutoConfTmpFileName);
 
+		enableFsync = saved_fsync;
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	enableFsync = saved_fsync;
 
 	FreeConfigVariables(head);
 
-	LWLockRelease(AutoFileLock);
+	if (!startup)
+		LWLockRelease(AutoFileLock);
 }
 
 

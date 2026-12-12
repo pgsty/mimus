@@ -9,7 +9,9 @@ that supports an extended subset of the SQL standard, including
 transactions, foreign keys, subqueries, triggers, user-defined types
 and functions.  This distribution also contains C language bindings.
 
-Copyright and license information can be found in the file COPYRIGHT.
+The Mimus kernel uses the [PostgreSQL License](LICENSE) by default.
+See [COPYRIGHT](COPYRIGHT) for attribution. Extensions are licensed
+separately.
 
 General documentation about this version of PostgreSQL can be found at
 <https://www.postgresql.org/docs/19/>.  In particular, information

@@ -1,4 +1,6 @@
 # Copyright (c) 2022-2026, PostgreSQL Global Development Group
+# Portions Copyright (c) 2026, PGSTY PTE. LTD.
+# Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
 
 initdb_sources = files(
   'findtimezone.c',
@@ -34,6 +36,7 @@ tests += {
     'env': {'with_icu': icu.found() ? 'yes' : 'no'},
     'tests': [
       't/001_initdb.pl',
+      't/002_mimus.pl',
     ],
   },
 }

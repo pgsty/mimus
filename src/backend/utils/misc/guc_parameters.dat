@@ -5,6 +5,8 @@
 # See src/backend/utils/misc/README for design notes.
 #
 # Portions Copyright (c) 2000-2026, PostgreSQL Global Development Group
+# Portions Copyright (c) 2026, PGSTY PTE. LTD.
+# Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
 #
 # src/backend/utils/misc/guc_parameters.dat
 #
@@ -2213,6 +2215,13 @@
   short_desc => 'Enables deprecation warnings for MD5 passwords.',
   variable => 'md5_password_warnings',
   boot_val => 'true',
+},
+
+{ name => 'mimus_required_features', type => 'string', context => 'PGC_POSTMASTER', group => 'PRESET_OPTIONS',
+  short_desc => 'Features required to start this cluster.',
+  flags => 'GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_AUTO_FILE',
+  variable => 'mimus_required_features_string', boot_val => '""',
+  show_hook => 'show_mimus_required_features',
 },
 
 { name => 'min_dynamic_shared_memory', type => 'int', context => 'PGC_POSTMASTER', group => 'RESOURCES_MEM',

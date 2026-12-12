@@ -1,4 +1,6 @@
 #-------------------------------------------------------------------------
+# Portions Copyright (c) 2026, PGSTY PTE. LTD.
+# Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
 #
 # Makefile--
 #    Makefile for utils/misc
@@ -15,6 +17,7 @@ include $(top_builddir)/src/Makefile.global
 override CPPFLAGS := -I. -I$(srcdir) $(CPPFLAGS)
 
 OBJS = \
+	mimus.o \
 	conffiles.o \
 	guc.o \
 	guc-file.o \

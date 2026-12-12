@@ -1,6 +1,9 @@
 # Copyright (c) 2022-2026, PostgreSQL Global Development Group
+# Portions Copyright (c) 2026, PGSTY PTE. LTD.
+# Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
 
 backend_sources += files(
+  'mimus.c',
   'conffiles.c',
   'guc.c',
   'guc_funcs.c',

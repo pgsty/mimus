@@ -5,6 +5,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *
  * IDENTIFICATION
@@ -24,6 +26,7 @@
 #include "storage/shmem_internal.h"
 #include "storage/subsystems.h"
 #include "utils/guc.h"
+#include "utils/mimus.h"
 
 /* GUCs */
 int			shared_memory_type = DEFAULT_SHARED_MEMORY_TYPE;
@@ -109,6 +112,7 @@ AttachSharedMemoryStructs(void)
 	 */
 	if (shmem_startup_hook)
 		shmem_startup_hook();
+	MimusCheckFeatures(MimusRequiredFeatures(), true);
 }
 #endif
 
@@ -122,8 +126,11 @@ CreateSharedMemoryAndSemaphores(void)
 	PGShmemHeader *shim;
 	PGShmemHeader *seghdr;
 	Size		size;
+	unsigned	required;
 
 	Assert(!IsUnderPostmaster);
+
+	required = MimusPrepareStartup();
 
 	/* Compute the size of the shared-memory block */
 	size = CalculateShmemSize();
@@ -157,6 +164,7 @@ CreateSharedMemoryAndSemaphores(void)
 	 */
 	if (shmem_startup_hook)
 		shmem_startup_hook();
+	MimusCheckFeatures(required, true);
 }
 
 /*

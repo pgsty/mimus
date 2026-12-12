@@ -14,6 +14,8 @@
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
+ * Portions Copyright (c) 2026, PGSTY PTE. LTD.
+ * Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
  *
  *
  * IDENTIFICATION
@@ -68,6 +70,7 @@
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/mimus.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
@@ -1338,6 +1341,34 @@ check_substitution_name(const char *name, const char *extname)
 	}
 }
 
+/* Check the flags of the specific script, including per-version control files. */
+static bool
+check_extension_script_permissions(ExtensionControlFile *control, const char *from_version)
+{
+	if (control->superuser && !superuser())
+	{
+		if (extension_is_trusted(control))
+			return true;
+		else if (from_version == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+					 errmsg("permission denied to create extension \"%s\"",
+							control->name),
+					 control->trusted
+					 ? errhint("Must have CREATE privilege on current database to create this extension.")
+					 : errhint("Must be superuser to create this extension.")));
+		else
+			ereport(ERROR,
+					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+					 errmsg("permission denied to update extension \"%s\"",
+							control->name),
+					 control->trusted
+					 ? errhint("Must have CREATE privilege on current database to update this extension.")
+					 : errhint("Must be superuser to update this extension.")));
+	}
+	return false;
+}
+
 /*
  * Execute the appropriate script file for installing or updating the extension
  *
@@ -1362,32 +1393,7 @@ execute_extension_script(Oid extensionOid, ExtensionControlFile *control,
 	ListCell   *lc;
 	ListCell   *lc2;
 
-	/*
-	 * Enforce superuser-ness if appropriate.  We postpone these checks until
-	 * here so that the control flags are correctly associated with the right
-	 * script(s) if they happen to be set in secondary control files.
-	 */
-	if (control->superuser && !superuser())
-	{
-		if (extension_is_trusted(control))
-			switch_to_superuser = true;
-		else if (from_version == NULL)
-			ereport(ERROR,
-					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-					 errmsg("permission denied to create extension \"%s\"",
-							control->name),
-					 control->trusted
-					 ? errhint("Must have CREATE privilege on current database to create this extension.")
-					 : errhint("Must be superuser to create this extension.")));
-		else
-			ereport(ERROR,
-					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-					 errmsg("permission denied to update extension \"%s\"",
-							control->name),
-					 control->trusted
-					 ? errhint("Must have CREATE privilege on current database to update this extension.")
-					 : errhint("Must be superuser to update this extension.")));
-	}
+	switch_to_superuser = check_extension_script_permissions(control, from_version);
 
 	filename = get_extension_script_filename(control, from_version, version);
 
@@ -1953,6 +1959,7 @@ CreateExtensionInternal(char *extensionName,
 						bool is_create)
 {
 	char	   *origSchemaName = schemaName;
+	unsigned	feature = MimusExtensionFeature(extensionName);
 	Oid			schemaOid = InvalidOid;
 	Oid			extowner = GetUserId();
 	ExtensionControlFile *pcontrol;
@@ -2031,6 +2038,18 @@ CreateExtensionInternal(char *extensionName,
 	 * Fetch control parameters for installation target version
 	 */
 	control = read_extension_aux_control_file(pcontrol, versionName);
+
+	/*
+	 * Mark the cluster before even a prerequisite or a new schema can be
+	 * written. Only an authorized installer may leave a durable requirement.
+	 */
+	if (feature)
+	{
+		check_extension_script_permissions(control, NULL);
+		MimusCheckFeatures(feature, true);
+		MimusRequireFeatures(feature, false);
+	}
+
 
 	/*
 	 * Determine the target schema to install the extension into
