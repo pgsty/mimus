@@ -39,5 +39,7 @@ extern bool pub_contains_invalid_column(Oid pubid, Relation relation,
 										bool *invalid_column_list,
 										bool *invalid_gen_col);
 extern void InvalidatePubRelSyncCache(Oid pubid, bool puballtables);
+extern bool check_simple_rowfilter_expr(Node *node, ParseState *pstate);
+
 
 #endif							/* PUBLICATIONCMDS_H */

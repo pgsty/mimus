@@ -23,16 +23,20 @@
 
 #include "access/commit_ts.h"
 #include "access/htup_details.h"
+#include "access/parallel.h"
 #include "access/slru.h"
 #include "access/transam.h"
+#include "access/xact.h"
 #include "access/xloginsert.h"
 #include "access/xlogutils.h"
+#include "common/hashfn.h"
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc_hooks.h"
+#include "utils/injection_point.h"
 #include "utils/timestamp.h"
 
 /*
@@ -96,6 +100,52 @@ static SlruDesc CommitTsSlruDesc;
 #define CommitTsCtl (&CommitTsSlruDesc)
 
 /*
+ * Mimus: commit timestamp overrides for Spock Delta Apply.
+ *
+ * SubTransactionIdSetCommitTsData() records a (time, origin) pair for the
+ * current transaction or subtransaction.  The pairs are private to the
+ * backend, live in TopTransactionContext and are keyed by real XID.  Aborting
+ * a subtransaction drops its XID and those of its committed children.  At
+ * commit, RecordTransactionCommit() puts the surviving pairs into the commit
+ * record, so the primary and redo write the same final values.
+ */
+typedef struct CommitTsOverride
+{
+	TransactionId xid;			/* hash key */
+	char		status;			/* hash entry status */
+	ReplOriginId nodeid;
+	TimestampTz time;
+} CommitTsOverride;
+
+#define SH_PREFIX		cts_override
+#define SH_ELEMENT_TYPE	CommitTsOverride
+#define SH_KEY_TYPE		TransactionId
+#define SH_KEY			xid
+#define SH_HASH_KEY(tb, key)	murmurhash32(key)
+#define SH_EQUAL(tb, a, b)		((a) == (b))
+#define SH_SCOPE		static inline
+#define SH_DECLARE
+#define SH_DEFINE
+#include "lib/simplehash.h"
+
+/* Reset at the end of each top-level transaction */
+static cts_override_hash *pending_overrides = NULL;
+
+/*
+ * Reads the overrides of one commit, which follow the order of the XID tree
+ * that TransactionTreeSetCommitTsData() walks.
+ */
+typedef struct CommitTsOverrideCursor
+{
+	const char *data;
+	int			count;
+	int			next;
+	TransactionId xid;			/* entry 'next', valid while next < count */
+	TimestampTz time;
+	ReplOriginId nodeid;
+} CommitTsOverrideCursor;
+
+/*
  * We keep a cache of the last value set in shared memory.
  *
  * This is also good place to keep the activation status.  We keep this
@@ -122,9 +172,12 @@ bool		track_commit_timestamp;
 
 static void SetXidCommitTsInPage(TransactionId xid, int nsubxids,
 								 TransactionId *subxids, TimestampTz ts,
-								 ReplOriginId nodeid, int64 pageno);
+								 ReplOriginId nodeid, int64 pageno,
+								 CommitTsOverrideCursor *cursor);
 static void TransactionIdSetCommitTs(TransactionId xid, TimestampTz ts,
-									 ReplOriginId nodeid, int slotno);
+									 ReplOriginId nodeid, int slotno,
+									 CommitTsOverrideCursor *cursor);
+static void CommitTsOverrideCursorLoad(CommitTsOverrideCursor *cursor);
 static void error_commit_ts_disabled(void);
 static void ActivateCommitTs(void);
 static void DeactivateCommitTs(void);
@@ -151,9 +204,32 @@ TransactionTreeSetCommitTsData(TransactionId xid, int nsubxids,
 							   TransactionId *subxids, TimestampTz timestamp,
 							   ReplOriginId nodeid)
 {
+	TransactionTreeSetCommitTsDataWithOverrides(xid, nsubxids, subxids,
+												timestamp, nodeid, 0, NULL);
+}
+
+/*
+ * As TransactionTreeSetCommitTsData(), except that the noverrides entries in
+ * overrides (unaligned xl_xact_subtrans_ts_entry) replace timestamp and
+ * nodeid for their XIDs.  They must follow the order of xid, subxids[0..]
+ * (see SubtransTsMatchesCommitTree()), so one forward pass writes each XID
+ * once, with its final value, under the bank lock.
+ */
+void
+TransactionTreeSetCommitTsDataWithOverrides(TransactionId xid, int nsubxids,
+											TransactionId *subxids,
+											TimestampTz timestamp,
+											ReplOriginId nodeid,
+											int noverrides,
+											const char *overrides)
+{
 	int			i;
 	TransactionId headxid;
 	TransactionId newestXact;
+	CommitTsOverrideCursor cursor;
+	CommitTsOverrideCursor *cur = NULL;
+	TimestampTz lastts = timestamp;
+	ReplOriginId lastnode = nodeid;
 
 	/*
 	 * No-op if the module is not active.
@@ -165,6 +241,22 @@ TransactionTreeSetCommitTsData(TransactionId xid, int nsubxids,
 	 */
 	if (!commitTsShared->commitTsActive)
 		return;
+
+	if (noverrides > 0)
+	{
+		cursor.data = overrides;
+		cursor.count = noverrides;
+		cursor.next = 0;
+		CommitTsOverrideCursorLoad(&cursor);
+		cur = &cursor;
+
+		/* The cached last commit describes the top-level XID. */
+		if (cursor.xid == xid)
+		{
+			lastts = cursor.time;
+			lastnode = cursor.nodeid;
+		}
+	}
 
 	/*
 	 * Figure out the latest Xid in this batch: either the last subxid if
@@ -197,7 +289,7 @@ TransactionTreeSetCommitTsData(TransactionId xid, int nsubxids,
 		/* subxids[i..j] are on the same page as the head */
 
 		SetXidCommitTsInPage(headxid, j - i, subxids + i, timestamp, nodeid,
-							 pageno);
+							 pageno, cur);
 
 		/* if we wrote out all subxids, we're done. */
 		if (j >= nsubxids)
@@ -214,13 +306,27 @@ TransactionTreeSetCommitTsData(TransactionId xid, int nsubxids,
 	/* update the cached value in shared memory */
 	LWLockAcquire(CommitTsLock, LW_EXCLUSIVE);
 	commitTsShared->xidLastCommit = xid;
-	commitTsShared->dataLastCommit.time = timestamp;
-	commitTsShared->dataLastCommit.nodeid = nodeid;
+	commitTsShared->dataLastCommit.time = lastts;
+	commitTsShared->dataLastCommit.nodeid = lastnode;
 
 	/* and move forwards our endpoint, if needed */
 	if (TransactionIdPrecedes(TransamVariables->newestCommitTsXid, newestXact))
 		TransamVariables->newestCommitTsXid = newestXact;
 	LWLockRelease(CommitTsLock);
+
+	/* Callers check the order, so every override has been written. */
+	Assert(cur == NULL || cursor.next == cursor.count);
+}
+
+/*
+ * Decode the override at cursor->next, if any.
+ */
+static void
+CommitTsOverrideCursorLoad(CommitTsOverrideCursor *cursor)
+{
+	if (cursor->next < cursor->count)
+		XactSubtransTsGetEntry(cursor->data, cursor->next, &cursor->xid,
+							   &cursor->time, &cursor->nodeid);
 }
 
 /*
@@ -230,7 +336,8 @@ TransactionTreeSetCommitTsData(TransactionId xid, int nsubxids,
 static void
 SetXidCommitTsInPage(TransactionId xid, int nsubxids,
 					 TransactionId *subxids, TimestampTz ts,
-					 ReplOriginId nodeid, int64 pageno)
+					 ReplOriginId nodeid, int64 pageno,
+					 CommitTsOverrideCursor *cursor)
 {
 	LWLock	   *lock = SimpleLruGetBankLock(CommitTsCtl, pageno);
 	int			slotno;
@@ -240,9 +347,9 @@ SetXidCommitTsInPage(TransactionId xid, int nsubxids,
 
 	slotno = SimpleLruReadPage(CommitTsCtl, pageno, true, &xid);
 
-	TransactionIdSetCommitTs(xid, ts, nodeid, slotno);
+	TransactionIdSetCommitTs(xid, ts, nodeid, slotno, cursor);
 	for (i = 0; i < nsubxids; i++)
-		TransactionIdSetCommitTs(subxids[i], ts, nodeid, slotno);
+		TransactionIdSetCommitTs(subxids[i], ts, nodeid, slotno, cursor);
 
 	CommitTsCtl->shared->page_dirty[slotno] = true;
 
@@ -256,7 +363,8 @@ SetXidCommitTsInPage(TransactionId xid, int nsubxids,
  */
 static void
 TransactionIdSetCommitTs(TransactionId xid, TimestampTz ts,
-						 ReplOriginId nodeid, int slotno)
+						 ReplOriginId nodeid, int slotno,
+						 CommitTsOverrideCursor *cursor)
 {
 	int			entryno = TransactionIdToCTsEntry(xid);
 	CommitTimestampEntry entry;
@@ -265,6 +373,15 @@ TransactionIdSetCommitTs(TransactionId xid, TimestampTz ts,
 
 	entry.time = ts;
 	entry.nodeid = nodeid;
+
+	/* Use the next override if it belongs to this XID */
+	if (cursor != NULL && cursor->next < cursor->count && cursor->xid == xid)
+	{
+		entry.time = cursor->time;
+		entry.nodeid = cursor->nodeid;
+		cursor->next++;
+		CommitTsOverrideCursorLoad(cursor);
+	}
 
 	memcpy(CommitTsCtl->shared->page_buffer[slotno] +
 		   SizeOfCommitTimestampEntry * entryno,
@@ -384,6 +501,173 @@ GetLatestCommitTsData(TimestampTz *ts, ReplOriginId *nodeid)
 	LWLockRelease(CommitTsLock);
 
 	return xid;
+}
+
+/*
+ * Record a different CommitTsData entry for a given subtransaction
+ *
+ * pgEdge uses this in Spock to track the correct commit ts and origin
+ * in case a delta apply had to force an update to a row that would
+ * otherwise not be updated because last-update-wins found in favor of
+ * the existing local row.
+ *
+ * Mimus: xid must be the current transaction or subtransaction.  Nothing is
+ * written to WAL here; the commit record carries the overrides that survive.
+ * The first value recorded for an XID wins.
+ */
+void
+SubTransactionIdSetCommitTsData(TransactionId xid, TimestampTz ts,
+								ReplOriginId nodeid)
+{
+	CommitTsOverride *entry;
+	bool		found;
+
+	/*
+	 * The commit would not record timestamps either.  See
+	 * TransactionTreeSetCommitTsData() about reading the flag without a lock.
+	 */
+	if (!commitTsShared->commitTsActive)
+		return;
+
+	/* A parallel worker shares the XID, but the leader writes the commit. */
+	if (IsParallelWorker())
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TRANSACTION_STATE),
+				 errmsg("cannot set a commit timestamp override in a parallel worker")));
+	if (!TransactionIdIsNormal(xid))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("cannot set a commit timestamp override for transaction %u",
+						xid)));
+	if (xid != GetCurrentTransactionIdIfAny())
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("cannot set a commit timestamp override for transaction %u",
+						xid),
+				 errdetail("Only the current transaction or subtransaction can be overridden.")));
+	Assert(!RecoveryInProgress());
+
+	if (pending_overrides == NULL)
+		pending_overrides = cts_override_create(TopTransactionContext, 16, NULL);
+
+	entry = cts_override_insert(pending_overrides, xid, &found);
+	if (!found)
+	{
+		entry->time = ts;
+		entry->nodeid = nodeid;
+	}
+}
+
+/*
+ * Does the current transaction have overrides that a commit would record?
+ */
+bool
+CommitTsHasPendingSubtransOverrides(void)
+{
+	return pending_overrides != NULL && pending_overrides->members > 0;
+}
+
+/*
+ * Count the live overrides in the committing tree xid, subxids[0..] without
+ * allocating memory, so the caller can check the WAL record limit first.
+ */
+int
+CommitTsCountPendingSubtransOverrides(TransactionId xid, int nsubxids,
+									  const TransactionId *subxids)
+{
+	int			n = 0;
+
+	if (!CommitTsHasPendingSubtransOverrides())
+		return 0;
+
+	for (int i = -1; i < nsubxids; i++)
+	{
+		TransactionId cur = (i < 0) ? xid : subxids[i];
+
+		if (cts_override_lookup(pending_overrides, cur) != NULL)
+			n++;
+	}
+
+	/* Aborted subtransactions have removed their entries already. */
+	Assert(n == pending_overrides->members);
+	return n;
+}
+
+/*
+ * Collect the overrides of the committing tree in the order xid, subxids[0..].
+ * Returns true on success and sets *data to an array of expected_count
+ * xl_xact_subtrans_ts_entry allocated in TopTransactionContext, or returns
+ * false on out-of-memory so the caller can clear origin state before failing.
+ * The caller must not be in a critical section.
+ */
+bool
+CommitTsCollectPendingSubtransOverrides(TransactionId xid, int nsubxids,
+										const TransactionId *subxids,
+										int expected_count,
+										char **data)
+{
+	xl_xact_subtrans_ts_entry *entries;
+	int			n = 0;
+	bool		simulate_oom = false;
+
+	*data = NULL;
+	if (expected_count <= 0)
+		return true;
+
+	INJECTION_POINT("commit-subtrans-ts-alloc-oom", &simulate_oom);
+	if (simulate_oom)
+		entries = NULL;
+	else
+		entries = MemoryContextAllocExtended(TopTransactionContext,
+											 (Size) expected_count *
+											 sizeof(xl_xact_subtrans_ts_entry),
+											 MCXT_ALLOC_HUGE | MCXT_ALLOC_NO_OOM);
+	if (entries == NULL)
+		return false;
+
+	for (int i = -1; i < nsubxids; i++)
+	{
+		TransactionId cur = (i < 0) ? xid : subxids[i];
+		CommitTsOverride *o = cts_override_lookup(pending_overrides, cur);
+
+		if (o == NULL)
+			continue;
+		entries[n].xid = cur;
+		entries[n].nodeid = o->nodeid;
+		entries[n].pad = 0;
+		entries[n].time_lo = (uint32) o->time;
+		entries[n].time_hi = (uint32) ((uint64) o->time >> 32);
+		n++;
+	}
+
+	Assert(n == expected_count);
+	*data = (char *) entries;
+	return true;
+}
+
+/*
+ * Forget the overrides of an aborted subtransaction and its committed
+ * children.
+ */
+void
+CommitTsAbortSubXactOverrides(TransactionId xid, int nchildren,
+							  const TransactionId *children)
+{
+	if (pending_overrides == NULL)
+		return;
+
+	cts_override_delete(pending_overrides, xid);
+	for (int i = 0; i < nchildren; i++)
+		cts_override_delete(pending_overrides, children[i]);
+}
+
+/*
+ * Called where TopTransactionContext is reset; the table went with it.
+ */
+void
+AtEOXact_CommitTsOverrides(void)
+{
+	pending_overrides = NULL;
 }
 
 static void
@@ -1020,6 +1304,19 @@ commit_ts_redo(XLogReaderState *record)
 							trunc->pageno);
 
 		SimpleLruTruncate(CommitTsCtl, trunc->pageno);
+	}
+	else if (info == COMMIT_TS_SUBTRANS_TS)
+	{
+		/*
+		 * Mimus 19.0.1-r2 wrote these records separately from the commit.
+		 * Recovery starting after one cannot see it, so its value was never
+		 * reliable.  Overrides now travel in the commit record.
+		 */
+		ereport(PANIC,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("unsupported legacy commit timestamp override record"),
+				 errdetail("COMMIT_TS_SUBTRANS_TS (0x20) records were written by Mimus 19.0.1-r2 with Spock Delta Apply."),
+				 errhint("Recover this WAL with the server version that wrote it, or rebuild from a base backup taken after the upgrade.")));
 	}
 	else
 		elog(PANIC, "commit_ts_redo: unknown op code %u", info);

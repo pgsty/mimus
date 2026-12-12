@@ -110,6 +110,8 @@
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
 
+#include "xact_internal.h"
+
 /*
  * Directory where Two-phase commit files reside within PGDATA
  */
@@ -2408,14 +2410,13 @@ RecordTransactionCommitPrepared(TransactionId xid,
 	 * potentially having AccessExclusiveLocks since we don't know whether or
 	 * not they do.
 	 */
-	recptr = XactLogCommitRecord(committs,
+	recptr = XactLogCommitRecordInternal(committs,
 								 nchildren, children, nrels, rels,
 								 nstats, stats,
 								 ninvalmsgs, invalmsgs,
 								 initfileinval,
 								 MyXactFlags | XACT_FLAGS_ACQUIREDACCESSEXCLUSIVELOCK,
-								 xid, gid);
-
+								 xid, gid, 0, NULL, &committs);
 
 	if (replorigin)
 		/* Move LSNs forward for this replication origin */

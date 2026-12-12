@@ -9,6 +9,7 @@
 #define MIMUS_TDE_RMGR_ID 140
 #define MIMUS_MYSQL     (1U << 1)
 #define MIMUS_BABELFISH (1U << 2)
+#define MIMUS_SPOCK     (1U << 3)
 
 /*
  * Unrelated entries can be discarded by RESET ALL, even on a syntax error.

@@ -18,6 +18,8 @@
 unsigned
 MimusExtensionFeature(const char *name)
 {
+	if (strcmp(name, "spock") == 0)
+		return MIMUS_SPOCK;
 	if (strcmp(name, "pg_tde") == 0)
 		return MIMUS_TDE;
 	if (strcmp(name, "pg_mysql") == 0)
@@ -64,7 +66,8 @@ show_mimus_wal_requires_tde(void)
 static unsigned
 MimusAvailableFeatures(bool ready)
 {
-	unsigned	features = 0;
+	/* Spock CommitTs redo is built in, including during archive recovery. */
+	unsigned	features = MIMUS_SPOCK;
 
 	/* Percona installs relation and redo methods at preload, WAL at shmem startup. */
 	if (RmgrIdExists(MIMUS_TDE_RMGR_ID) &&
@@ -112,7 +115,10 @@ MimusFeatureList(unsigned mask)
 	/* These strings are also returned by the GUC show hook. */
 	static const char *const values[] = {
 		"", "tde", "mysql", "tde,mysql",
-		"babelfish", "tde,babelfish", "mysql,babelfish", "tde,mysql,babelfish"
+		"babelfish", "tde,babelfish", "mysql,babelfish", "tde,mysql,babelfish",
+		"spock", "tde,spock", "mysql,spock", "tde,mysql,spock",
+		"babelfish,spock", "tde,babelfish,spock", "mysql,babelfish,spock",
+		"tde,mysql,babelfish,spock"
 	};
 
 	Assert(mask < lengthof(values));
@@ -133,6 +139,8 @@ parse_features(const char *setting)
 	{
 		if (strcmp(name, "tde") == 0)
 			mask |= MIMUS_TDE;
+		else if (strcmp(name, "spock") == 0)
+			mask |= MIMUS_SPOCK;
 		else if (strcmp(name, "mysql") == 0)
 			mask |= MIMUS_MYSQL;
 		else if (strcmp(name, "babelfish") == 0)

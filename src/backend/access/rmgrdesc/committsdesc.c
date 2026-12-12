@@ -37,6 +37,21 @@ commit_ts_desc(StringInfo buf, XLogReaderState *record)
 		appendStringInfo(buf, "pageno %" PRId64 ", oldestXid %u",
 						 trunc->pageno, trunc->oldestXid);
 	}
+	else if (info == COMMIT_TS_SUBTRANS_TS)
+	{
+		/* Mimus: legacy record, decoded for diagnosis only */
+		SubTransactionCommitTsEntry entry;
+		uint32		len = XLogRecGetDataLen(record);
+
+		if (len != sizeof(entry))
+			appendStringInfo(buf, "legacy, invalid length %u", len);
+		else
+		{
+			memcpy(&entry, rec, sizeof(entry));
+			appendStringInfo(buf, "legacy, xid %u, time %" PRId64 ", nodeid %u",
+							 entry.xid, entry.time, entry.nodeid);
+		}
+	}
 }
 
 const char *
@@ -48,6 +63,8 @@ commit_ts_identify(uint8 info)
 			return "ZEROPAGE";
 		case COMMIT_TS_TRUNCATE:
 			return "TRUNCATE";
+		case COMMIT_TS_SUBTRANS_TS:
+			return "SUBTRANS_TS";
 		default:
 			return NULL;
 	}

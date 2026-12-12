@@ -1478,7 +1478,6 @@ SummarizeXactRecord(XLogReaderState *xlogreader, BlockRefTable *brtab)
 	if (xact_info == XLOG_XACT_COMMIT ||
 		xact_info == XLOG_XACT_COMMIT_PREPARED)
 	{
-		xl_xact_commit *xlrec = (xl_xact_commit *) XLogRecGetData(xlogreader);
 		xl_xact_parsed_commit parsed;
 		int			i;
 
@@ -1486,7 +1485,7 @@ SummarizeXactRecord(XLogReaderState *xlogreader, BlockRefTable *brtab)
 		 * Don't track modified blocks for any relations that were removed on
 		 * commit.
 		 */
-		ParseCommitRecord(XLogRecGetInfo(xlogreader), xlrec, &parsed);
+		XactParseCommitRecordChecked(xlogreader, &parsed, NULL, NULL, ERROR);
 		for (i = 0; i < parsed.nrels; ++i)
 		{
 			ForkNumber	forknum;

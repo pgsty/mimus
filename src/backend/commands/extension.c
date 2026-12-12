@@ -2046,6 +2046,9 @@ CreateExtensionInternal(char *extensionName,
 	if (feature)
 	{
 		check_extension_script_permissions(control, NULL);
+		/* Spock checks that it was preloaded. Do this before marking PGDATA. */
+		if (feature == MIMUS_SPOCK)
+			load_file("$libdir/spock", false);
 		MimusCheckFeatures(feature, true);
 		MimusRequireFeatures(feature, false);
 	}

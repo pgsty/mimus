@@ -692,7 +692,7 @@ check_simple_rowfilter_expr_walker(Node *node, ParseState *pstate)
  *
  * See check_simple_rowfilter_expr_walker for details.
  */
-static bool
+bool
 check_simple_rowfilter_expr(Node *node, ParseState *pstate)
 {
 	return check_simple_rowfilter_expr_walker(node, pstate);

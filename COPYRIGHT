@@ -2,8 +2,9 @@ Mimus Kernel Copyright Notices
 ==============================
 
 The Mimus kernel uses the PostgreSQL License by default. See LICENSE for
-the full terms. Notices in individual files and subdirectories still
-apply. Extensions are licensed separately.
+the full terms, including the Percona and pgEdge disclaimers. Notices in
+individual files and subdirectories still apply. Extensions are licensed
+separately.
 
 PostgreSQL
 ----------
@@ -18,3 +19,9 @@ Maintained by Ruohang Feng @ PGSTY (rh@vonng.com)
 Percona Server for PostgreSQL (pg_tde kernel support)
 -----------------------------------------------------
 Copyright (c) 2024-2025, Percona LLC and/or its affiliates
+
+pgEdge Spock (logical replication)
+----------------------------------
+Copyright (c) 2021-2025, pgEdge, Inc.
+Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
+Portions Copyright (c) 1994, The Regents of the University of California

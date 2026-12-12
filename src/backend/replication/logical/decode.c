@@ -213,13 +213,11 @@ xact_decode(LogicalDecodingContext *ctx, XLogRecordBuffer *buf)
 		case XLOG_XACT_COMMIT:
 		case XLOG_XACT_COMMIT_PREPARED:
 			{
-				xl_xact_commit *xlrec;
 				xl_xact_parsed_commit parsed;
 				TransactionId xid;
 				bool		two_phase = false;
 
-				xlrec = (xl_xact_commit *) XLogRecGetData(r);
-				ParseCommitRecord(XLogRecGetInfo(buf->record), xlrec, &parsed);
+				XactParseCommitRecordChecked(r, &parsed, NULL, NULL, ERROR);
 
 				if (!TransactionIdIsValid(parsed.twophase_xid))
 					xid = XLogRecGetXid(r);

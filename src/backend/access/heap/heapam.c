@@ -50,6 +50,7 @@
 #include "storage/predicate.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
+#include "utils/attoptcache.h"
 #include "utils/datum.h"
 #include "utils/injection_point.h"
 #include "utils/inval.h"
@@ -71,6 +72,7 @@ static void check_lock_if_inplace_updateable_rel(Relation relation,
 												 HeapTuple newtup);
 static void check_inplace_rel_lock(HeapTuple oldtup);
 #endif
+static Bitmapset *HeapDetermineLogOldColumns(Relation relation);
 static Bitmapset *HeapDetermineColumnsInfo(Relation relation,
 										   Bitmapset *interesting_cols,
 										   Bitmapset *external_cols,
@@ -111,6 +113,7 @@ static void index_delete_sort(TM_IndexDeleteOp *delstate);
 static int	bottomup_sort_and_shrink(TM_IndexDeleteOp *delstate);
 static XLogRecPtr log_heap_new_cid(Relation relation, HeapTuple tup);
 static HeapTuple ExtractReplicaIdentity(Relation relation, HeapTuple tp, bool key_required,
+										Bitmapset *logged_old_attrs,
 										bool *copy);
 
 
@@ -3013,7 +3016,7 @@ l1:
 	 * we don't PANIC upon a memory allocation failure.
 	 */
 	old_key_tuple = walLogical ?
-		ExtractReplicaIdentity(relation, &tp, true, &old_key_copied) : NULL;
+		ExtractReplicaIdentity(relation, &tp, true, NULL, &old_key_copied) : NULL;
 
 	/*
 	 * If this is the first possibly-multixact-able operation in the current
@@ -3281,6 +3284,7 @@ heap_update(Relation relation, const ItemPointerData *otid, HeapTuple newtup,
 	Bitmapset  *id_attrs;
 	Bitmapset  *interesting_attrs;
 	Bitmapset  *modified_attrs;
+	Bitmapset  *logged_old_attrs;
 	ItemId		lp;
 	HeapTupleData oldtup;
 	HeapTuple	heaptup;
@@ -3456,6 +3460,12 @@ heap_update(Relation relation, const ItemPointerData *otid, HeapTuple newtup,
 	modified_attrs = HeapDetermineColumnsInfo(relation, interesting_attrs,
 											  id_attrs, &oldtup,
 											  newtup, &id_has_external);
+
+	if (!IsCatalogRelationOid(relation->rd_id))
+		logged_old_attrs = HeapDetermineLogOldColumns(relation);
+	else
+		/* No need to log old values for catalog tables */
+		logged_old_attrs = NULL;
 
 	/*
 	 * If we're not updating any "key" column, we can grab a weaker lock type.
@@ -3741,6 +3751,7 @@ l2:
 		bms_free(key_attrs);
 		bms_free(id_attrs);
 		bms_free(modified_attrs);
+		bms_free(logged_old_attrs);
 		bms_free(interesting_attrs);
 		return result;
 	}
@@ -4119,6 +4130,7 @@ l2:
 	old_key_tuple = ExtractReplicaIdentity(relation, &oldtup,
 										   bms_overlap(modified_attrs, id_attrs) ||
 										   id_has_external,
+										   logged_old_attrs,
 										   &old_key_copied);
 
 	clear_all_visible = PageIsAllVisible(page);
@@ -4384,6 +4396,7 @@ l2:
 	bms_free(key_attrs);
 	bms_free(id_attrs);
 	bms_free(modified_attrs);
+	bms_free(logged_old_attrs);
 	bms_free(interesting_attrs);
 
 	return TM_Ok;
@@ -4554,6 +4567,26 @@ heap_attr_equals(TupleDesc tupdesc, int attrnum, Datum value1, Datum value2,
 		att = TupleDescCompactAttr(tupdesc, attrnum - 1);
 		return datumIsEqual(value1, value2, att->attbyval, att->attlen);
 	}
+}
+
+static Bitmapset *
+HeapDetermineLogOldColumns(Relation relation)
+{
+	int				attnum;
+	Bitmapset	   *logged_cols = NULL;
+	TupleDesc		tupdesc = RelationGetDescr(relation);
+	AttributeOpts  *aopt;
+
+	for (attnum = 1; attnum <= tupdesc->natts; attnum++)
+	{
+		aopt = get_attribute_options(relation->rd_id, attnum);
+		if (aopt != NULL && aopt->log_old_value)
+			logged_cols = bms_add_member(logged_cols,
+										 attnum -
+										 FirstLowInvalidHeapAttributeNumber);
+	}
+
+	return logged_cols;
 }
 
 /*
@@ -9357,6 +9390,7 @@ log_heap_new_cid(Relation relation, HeapTuple tup)
  */
 static HeapTuple
 ExtractReplicaIdentity(Relation relation, HeapTuple tp, bool key_required,
+					   Bitmapset *logged_old_attrs,
 					   bool *copy)
 {
 	TupleDesc	desc = RelationGetDescr(relation);
@@ -9392,7 +9426,7 @@ ExtractReplicaIdentity(Relation relation, HeapTuple tp, bool key_required,
 	}
 
 	/* if the key isn't required and we're only logging the key, we're done */
-	if (!key_required)
+	if (!key_required && logged_old_attrs == NULL)
 		return NULL;
 
 	/* find out the replica identity columns */
@@ -9405,7 +9439,7 @@ ExtractReplicaIdentity(Relation relation, HeapTuple tp, bool key_required,
 	 * calculate key_required accurately.  But heap_delete just passes
 	 * constant true for key_required, so we can hit this case in deletes.)
 	 */
-	if (bms_is_empty(idattrs))
+	if (bms_is_empty(idattrs) && bms_is_empty(logged_old_attrs))
 		return NULL;
 
 	/*
@@ -9417,10 +9451,11 @@ ExtractReplicaIdentity(Relation relation, HeapTuple tp, bool key_required,
 
 	for (int i = 0; i < desc->natts; i++)
 	{
-		if (bms_is_member(i + 1 - FirstLowInvalidHeapAttributeNumber,
-						  idattrs))
+		int			att = i + 1 - FirstLowInvalidHeapAttributeNumber;
+
+		if (bms_is_member(att, idattrs))
 			Assert(!nulls[i]);
-		else
+		else if (!bms_is_member(att, logged_old_attrs))
 			nulls[i] = true;
 	}
 

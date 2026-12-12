@@ -2436,7 +2436,10 @@ getRecordTimestamp(XLogReaderState *record, TimestampTz *recordXtime)
 	if (rmid == RM_XACT_ID && (xact_info == XLOG_XACT_COMMIT ||
 							   xact_info == XLOG_XACT_COMMIT_PREPARED))
 	{
-		*recordXtime = ((xl_xact_commit *) XLogRecGetData(record))->xact_time;
+		xl_xact_parsed_commit parsed;
+
+		XactParseCommitRecordChecked(record, &parsed, NULL, NULL, PANIC);
+		*recordXtime = parsed.xact_time;
 		return true;
 	}
 	if (rmid == RM_XACT_ID && (xact_info == XLOG_XACT_ABORT ||
@@ -2625,21 +2628,15 @@ recoveryStopsBefore(XLogReaderState *record)
 
 	xact_info = XLogRecGetInfo(record) & XLOG_XACT_OPMASK;
 
-	if (xact_info == XLOG_XACT_COMMIT)
+	if (xact_info == XLOG_XACT_COMMIT ||
+		xact_info == XLOG_XACT_COMMIT_PREPARED)
 	{
-		isCommit = true;
-		recordXid = XLogRecGetXid(record);
-	}
-	else if (xact_info == XLOG_XACT_COMMIT_PREPARED)
-	{
-		xl_xact_commit *xlrec = (xl_xact_commit *) XLogRecGetData(record);
 		xl_xact_parsed_commit parsed;
 
+		XactParseCommitRecordChecked(record, &parsed, NULL, NULL, PANIC);
 		isCommit = true;
-		ParseCommitRecord(XLogRecGetInfo(record),
-						  xlrec,
-						  &parsed);
-		recordXid = parsed.twophase_xid;
+		recordXid = (xact_info == XLOG_XACT_COMMIT_PREPARED) ?
+			parsed.twophase_xid : XLogRecGetXid(record);
 	}
 	else if (xact_info == XLOG_XACT_ABORT)
 	{
@@ -2806,12 +2803,9 @@ recoveryStopsAfter(XLogReaderState *record)
 		/* Extract the XID of the committed/aborted transaction */
 		if (xact_info == XLOG_XACT_COMMIT_PREPARED)
 		{
-			xl_xact_commit *xlrec = (xl_xact_commit *) XLogRecGetData(record);
 			xl_xact_parsed_commit parsed;
 
-			ParseCommitRecord(XLogRecGetInfo(record),
-							  xlrec,
-							  &parsed);
+			XactParseCommitRecordChecked(record, &parsed, NULL, NULL, PANIC);
 			recordXid = parsed.twophase_xid;
 		}
 		else if (xact_info == XLOG_XACT_ABORT_PREPARED)

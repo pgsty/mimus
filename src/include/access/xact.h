@@ -97,6 +97,13 @@ extern PGDLLIMPORT bool bsysscan;
 extern PGDLLIMPORT int MyXactFlags;
 
 /*
+ * Spock:
+ * Incoming remote commit timestamp used in our monotonically increasing
+ * logical clock.
+ */
+extern PGDLLIMPORT TimestampTz remoteTransactionStopTimestamp;
+
+/*
  * XACT_FLAGS_ACCESSEDTEMPNAMESPACE - set when a temporary object is accessed.
  * We don't allow PREPARE TRANSACTION in that case.
  */
@@ -195,6 +202,7 @@ typedef struct SavedTransactionCharacteristics
 #define XACT_XINFO_HAS_AE_LOCKS			(1U << 6)
 #define XACT_XINFO_HAS_GID				(1U << 7)
 #define XACT_XINFO_HAS_DROPPED_STATS	(1U << 8)
+#define XACT_XINFO_HAS_SUBTRANS_TS		(1U << 9)	/* Mimus: plain commit only */
 
 /*
  * Also stored in xinfo, these indicating a variety of additional actions that
@@ -318,6 +326,41 @@ typedef struct xl_xact_origin
 	TimestampTz origin_timestamp;
 } xl_xact_origin;
 
+/*
+ * Mimus: commit timestamp overrides recorded by Spock Delta Apply with
+ * SubTransactionIdSetCommitTsData().  They are the last part of a plain
+ * commit record, after xl_xact_origin, so they are stored unaligned.  The
+ * timestamp is split like xl_xact_stats_item so the entry only needs int32
+ * alignment; readers copy entries before use.
+ */
+typedef struct xl_xact_subtrans_ts_entry
+{
+	TransactionId xid;
+	ReplOriginId nodeid;
+	uint16		pad;			/* always zero */
+	uint32		time_lo;
+	uint32		time_hi;
+} xl_xact_subtrans_ts_entry;
+
+typedef struct xl_xact_subtrans_ts
+{
+	int32		nsubts;			/* number of entries, always > 0 */
+	xl_xact_subtrans_ts_entry entries[FLEXIBLE_ARRAY_MEMBER];
+} xl_xact_subtrans_ts;
+#define MinSizeOfXactSubtransTs offsetof(xl_xact_subtrans_ts, entries)
+
+static inline void
+XactSubtransTsGetEntry(const char *data, int i, TransactionId *xid,
+					   TimestampTz *time, ReplOriginId *nodeid)
+{
+	xl_xact_subtrans_ts_entry entry;
+
+	memcpy(&entry, data + (Size) i * sizeof(entry), sizeof(entry));
+	*xid = entry.xid;
+	*time = (TimestampTz) (((uint64) entry.time_hi << 32) | entry.time_lo);
+	*nodeid = entry.nodeid;
+}
+
 typedef struct xl_xact_commit
 {
 	TimestampTz xact_time;		/* time of commit */
@@ -331,6 +374,7 @@ typedef struct xl_xact_commit
 	/* xl_xact_twophase follows if XINFO_HAS_TWOPHASE */
 	/* twophase_gid follows if XINFO_HAS_GID. As a null-terminated string. */
 	/* xl_xact_origin follows if XINFO_HAS_ORIGIN, stored unaligned! */
+	/* xl_xact_subtrans_ts follows if XINFO_HAS_SUBTRANS_TS, unaligned too */
 } xl_xact_commit;
 #define MinSizeOfXactCommit (offsetof(xl_xact_commit, xact_time) + sizeof(TimestampTz))
 
@@ -521,6 +565,19 @@ extern XLogRecPtr XactLogAbortRecord(TimestampTz abort_time,
 									 int xactflags, TransactionId twophase_xid,
 									 const char *twophase_gid);
 extern void xact_redo(XLogReaderState *record);
+
+/* Mimus: bounded parsing of commit records and optional timestamp overrides */
+extern bool ParseCommitRecordSubtransTs(uint8 info, const xl_xact_commit *xlrec,
+										Size main_data_len, int *nsubts,
+										const char **data);
+extern bool SubtransTsMatchesCommitTree(TransactionId xid, int nsubxacts,
+										const TransactionId *subxacts,
+										int nsubts, const char *data);
+extern void XactParseCommitRecordChecked(XLogReaderState *record,
+										 xl_xact_parsed_commit *parsed,
+										 int *nsubts_out,
+										 const char **subts_out,
+										 int emode);
 
 /* xactdesc.c */
 extern void xact_desc(StringInfo buf, XLogReaderState *record);

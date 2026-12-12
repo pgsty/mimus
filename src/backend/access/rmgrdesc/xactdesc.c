@@ -137,6 +137,154 @@ ParseCommitRecord(uint8 info, xl_xact_commit *xlrec, xl_xact_parsed_commit *pars
 	}
 }
 
+/*
+ * Mimus: advance *off past an int count followed by that many elements, if
+ * they fit in len bytes.  *off <= len on entry and on success.
+ */
+static bool
+skip_counted(const char *rec, Size len, Size *off, Size hdrsize, Size elemsize)
+{
+	int			count;
+
+	if (len - *off < hdrsize)
+		return false;
+	memcpy(&count, rec + *off, sizeof(int));
+	if (count < 0)
+		return false;
+	*off += hdrsize;
+	if ((uint64) count * elemsize > len - *off)
+		return false;
+	*off += (Size) count * elemsize;
+	return true;
+}
+
+/*
+ * Mimus: find the commit timestamp overrides of a commit record.
+ *
+ * ParseCommitRecord() trusts the counts in the record.  If the record says it
+ * carries overrides, every part is checked against main_data_len here, and
+ * the overrides must end the record.  Returns false for a malformed record.
+ * Otherwise *nsubts and *data describe the overrides (0 and NULL if none);
+ * the data is unaligned, see XactSubtransTsGetEntry().  Callers with an
+ * XLogReaderState use this before ParseCommitRecord().
+ */
+bool
+ParseCommitRecordSubtransTs(uint8 info, const xl_xact_commit *xlrec,
+							Size main_data_len, int *nsubts, const char **data)
+{
+	const char *rec = (const char *) xlrec;
+	Size		off = MinSizeOfXactCommit;
+	uint32		xinfo;
+	int32		count;
+
+	*nsubts = 0;
+	*data = NULL;
+
+	if (main_data_len < off)
+		return false;
+	if (!(info & XLOG_XACT_HAS_INFO))
+		return (main_data_len == off);
+	if (main_data_len - off < sizeof(xl_xact_xinfo))
+		return false;
+	memcpy(&xinfo, rec + off, sizeof(xinfo));
+	off += sizeof(xl_xact_xinfo);
+
+	/* Only plain commits carry overrides; PREPARE refuses them. */
+	if ((xinfo & XACT_XINFO_HAS_SUBTRANS_TS) &&
+		((info & XLOG_XACT_OPMASK) != XLOG_XACT_COMMIT ||
+		 (xinfo & (XACT_XINFO_HAS_TWOPHASE | XACT_XINFO_HAS_GID))))
+		return false;
+
+	if (xinfo & XACT_XINFO_HAS_DBINFO)
+	{
+		if (main_data_len - off < sizeof(xl_xact_dbinfo))
+			return false;
+		off += sizeof(xl_xact_dbinfo);
+	}
+	if ((xinfo & XACT_XINFO_HAS_SUBXACTS) &&
+		!skip_counted(rec, main_data_len, &off, MinSizeOfXactSubxacts,
+					  sizeof(TransactionId)))
+		return false;
+	if ((xinfo & XACT_XINFO_HAS_RELFILELOCATORS) &&
+		!skip_counted(rec, main_data_len, &off, MinSizeOfXactRelfileLocators,
+					  sizeof(RelFileLocator)))
+		return false;
+	if ((xinfo & XACT_XINFO_HAS_DROPPED_STATS) &&
+		!skip_counted(rec, main_data_len, &off, MinSizeOfXactStatsItems,
+					  sizeof(xl_xact_stats_item)))
+		return false;
+	if ((xinfo & XACT_XINFO_HAS_INVALS) &&
+		!skip_counted(rec, main_data_len, &off, MinSizeOfXactInvals,
+					  sizeof(SharedInvalidationMessage)))
+		return false;
+	if (xinfo & XACT_XINFO_HAS_TWOPHASE)
+	{
+		if (main_data_len - off < sizeof(xl_xact_twophase))
+			return false;
+		off += sizeof(xl_xact_twophase);
+		if (xinfo & XACT_XINFO_HAS_GID)
+		{
+			const char *nul = memchr(rec + off, '\0', main_data_len - off);
+
+			if (nul == NULL)
+				return false;
+			off += (Size) (nul - (rec + off)) + 1;
+		}
+	}
+	if (xinfo & XACT_XINFO_HAS_ORIGIN)
+	{
+		if (main_data_len - off < sizeof(xl_xact_origin))
+			return false;
+		off += sizeof(xl_xact_origin);
+	}
+
+	if (!(xinfo & XACT_XINFO_HAS_SUBTRANS_TS))
+		return (off == main_data_len);
+
+	if (main_data_len - off < MinSizeOfXactSubtransTs)
+		return false;
+	memcpy(&count, rec + off, sizeof(count));
+	off += MinSizeOfXactSubtransTs;
+	if (count <= 0 ||
+		(uint64) count * sizeof(xl_xact_subtrans_ts_entry) != main_data_len - off)
+		return false;
+
+	*nsubts = count;
+	*data = rec + off;
+	return true;
+}
+
+/*
+ * Mimus: do the overrides name members of the commit's XID tree, each once,
+ * in the order xid, subxacts[0..]?  Replay applies them in one pass in that
+ * order.
+ */
+bool
+SubtransTsMatchesCommitTree(TransactionId xid, int nsubxacts,
+							const TransactionId *subxacts,
+							int nsubts, const char *data)
+{
+	int			pos = 0;		/* 0 is xid, then subxacts[pos - 1] */
+
+	for (int i = 0; i < nsubts; i++)
+	{
+		TransactionId oxid;
+		TimestampTz time;
+		ReplOriginId nodeid;
+
+		XactSubtransTsGetEntry(data, i, &oxid, &time, &nodeid);
+		if (!TransactionIdIsNormal(oxid))
+			return false;
+		while (pos <= nsubxacts &&
+			   (pos == 0 ? xid : subxacts[pos - 1]) != oxid)
+			pos++;
+		if (pos > nsubxacts)
+			return false;
+		pos++;
+	}
+	return true;
+}
+
 void
 ParseAbortRecord(uint8 info, xl_xact_abort *xlrec, xl_xact_parsed_abort *parsed)
 {
@@ -331,9 +479,20 @@ xact_desc_stats(StringInfo buf, const char *label,
 }
 
 static void
-xact_desc_commit(StringInfo buf, uint8 info, xl_xact_commit *xlrec, ReplOriginId origin_id)
+xact_desc_commit(StringInfo buf, uint8 info, xl_xact_commit *xlrec, ReplOriginId origin_id,
+				 Size main_data_len, TransactionId xid)
 {
 	xl_xact_parsed_commit parsed;
+	int			nsubts;
+	const char *subts;
+
+	/* Mimus: describe a malformed record without parsing it */
+	if (!ParseCommitRecordSubtransTs(info, xlrec, main_data_len, &nsubts, &subts))
+	{
+		appendStringInfo(buf, "invalid commit timestamp overrides, record length %zu",
+						 main_data_len);
+		return;
+	}
 
 	ParseCommitRecord(info, xlrec, &parsed);
 
@@ -363,6 +522,27 @@ xact_desc_commit(StringInfo buf, uint8 info, xl_xact_commit *xlrec, ReplOriginId
 						 origin_id,
 						 LSN_FORMAT_ARGS(parsed.origin_lsn),
 						 timestamptz_to_str(parsed.origin_timestamp));
+	}
+
+	/* Mimus: xid@time/origin, the time in microseconds since 2000-01-01 */
+	if (nsubts > 0)
+	{
+		appendStringInfo(buf, "; subtrans_ts %d:", nsubts);
+		if (!SubtransTsMatchesCommitTree(xid, parsed.nsubxacts, parsed.subxacts,
+										 nsubts, subts))
+			appendStringInfoString(buf, " invalid order");
+		else
+		{
+			for (int i = 0; i < nsubts; i++)
+			{
+				TransactionId oxid;
+				TimestampTz time;
+				ReplOriginId nodeid;
+
+				XactSubtransTsGetEntry(subts, i, &oxid, &time, &nodeid);
+				appendStringInfo(buf, " %u@%" PRId64 "/%u", oxid, time, nodeid);
+			}
+		}
 	}
 }
 
@@ -446,7 +626,8 @@ xact_desc(StringInfo buf, XLogReaderState *record)
 		xl_xact_commit *xlrec = (xl_xact_commit *) rec;
 
 		xact_desc_commit(buf, XLogRecGetInfo(record), xlrec,
-						 XLogRecGetOrigin(record));
+						 XLogRecGetOrigin(record), XLogRecGetDataLen(record),
+						 XLogRecGetXid(record));
 	}
 	else if (info == XLOG_XACT_ABORT || info == XLOG_XACT_ABORT_PREPARED)
 	{

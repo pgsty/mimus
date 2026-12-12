@@ -75,6 +75,8 @@
 #include "utils/typcache.h"
 #include "utils/wait_event.h"
 
+#include "xact_internal.h"
+
 /*
  *	User-tweakable parameters
  */
@@ -137,6 +139,15 @@ static TransactionId *ParallelCurrentXids;
  * recording flags.
  */
 int			MyXactFlags;
+
+/*
+ * Spock:
+ * Incoming remote commit timestamp used in our monotonically increasing
+ * logical clock. This will be set by a logical replication apply worker
+ * to bump our local logical clock forward in case we receive a remote
+ * transaction that appears to have happened in the future.
+ */
+TimestampTz	remoteTransactionStopTimestamp = 0;
 
 /*
  *	transaction states - transaction state from server perspective
@@ -373,6 +384,26 @@ static void ShowTransactionState(const char *str);
 static void ShowTransactionStateRec(const char *str, TransactionState s);
 static const char *BlockStateAsString(TBlockState blockState);
 static const char *TransStateAsString(TransState state);
+
+/*
+ * Spock:
+ * Hook function to be called while holding the WAL insert spinlock
+ * to adjust commit timestamps via Lamport clock if needed.
+ */
+static void EnsureMonotonicTransactionStopTimestamp(void *data);
+
+/* Mimus: commit timestamp overrides travel in the commit record */
+static void XactCheckCommitRecordSize(int nsubxacts, int nrels,
+									  int ndroppedstats, int nmsgs,
+									  int nsubts);
+static XLogRecPtr XactLogAbortRecordInternal(TimestampTz abort_time,
+											 int nsubxacts, TransactionId *subxacts,
+											 int nrels, RelFileLocator *rels,
+											 int ndroppedstats,
+											 xl_xact_stats_item *droppedstats,
+											 int xactflags, TransactionId twophase_xid,
+											 const char *twophase_gid,
+											 bool log_origin);
 
 
 /* ----------------------------------------------------------------
@@ -1358,6 +1389,8 @@ RecordTransactionCommit(void)
 	SharedInvalidationMessage *invalMessages = NULL;
 	bool		RelcacheInitFileInval = false;
 	bool		wrote_xlog;
+	int			nsubts;
+	char	   *subts = NULL;
 
 	/*
 	 * Log pending invalidations for logical decoding of in-progress
@@ -1376,7 +1409,13 @@ RecordTransactionCommit(void)
 	if (XLogStandbyInfoActive())
 		nmsgs = xactGetCommittedInvalidationMessages(&invalMessages,
 													 &RelcacheInitFileInval);
-	wrote_xlog = (XactLastRecEnd != 0);
+	nsubts = CommitTsCountPendingSubtransOverrides(xid, nchildren, children);
+
+	/*
+	 * Mimus: overrides are WAL-logged by the commit record alone, but they
+	 * need the same flush and synchronous replication wait as other WAL.
+	 */
+	wrote_xlog = (XactLastRecEnd != 0 || nsubts > 0);
 
 	/* Load the injection point before entering the critical section */
 	INJECTION_POINT_LOAD("commit-before-clog-update");
@@ -1398,8 +1437,9 @@ RecordTransactionCommit(void)
 		if (nrels != 0 || ndroppedstats != 0)
 			elog(ERROR, "cannot commit a transaction that deleted files but has no xid");
 
-		/* Can't have child XIDs either; AssignTransactionId enforces this */
+		/* Can't have child XIDs or overrides either; setter requires XID */
 		Assert(nchildren == 0);
+		Assert(nsubts == 0);
 
 		/*
 		 * Transactions without an assigned xid can contain invalidation
@@ -1450,6 +1490,28 @@ RecordTransactionCommit(void)
 					  replorigin_xact_state.origin != DoNotReplicateId);
 
 		/*
+		 * Mimus: check the WAL record size before allocating the override
+		 * array, and clear pending origin progress on either limit rejection
+		 * or OOM before entering the critical section.
+		 */
+		if (nsubts > 0)
+		{
+			XactCheckCommitRecordSize(nchildren, nrels, ndroppedstats, nmsgs,
+									  nsubts);
+			if (!CommitTsCollectPendingSubtransOverrides(xid, nchildren,
+														 children, nsubts,
+														 &subts))
+			{
+				replorigin_xact_clear(false);
+				ereport(ERROR,
+						(errcode(ERRCODE_OUT_OF_MEMORY),
+						 errmsg("out of memory"),
+						 errdetail("Failed on commit timestamp override array for %d entries.",
+								   nsubts)));
+			}
+		}
+
+		/*
 		 * Mark ourselves as within our "commit critical section".  This
 		 * forces any concurrent checkpoint to wait until we've updated
 		 * pg_xact.  Without this, it is possible for the checkpoint to set
@@ -1485,13 +1547,14 @@ RecordTransactionCommit(void)
 		/*
 		 * Insert the commit XLOG record.
 		 */
-		XactLogCommitRecord(GetCurrentTransactionStopTimestamp(),
-							nchildren, children, nrels, rels,
-							ndroppedstats, droppedstats,
-							nmsgs, invalMessages,
-							RelcacheInitFileInval,
-							MyXactFlags,
-							InvalidTransactionId, NULL /* plain commit */ );
+		XactLogCommitRecordInternal(GetCurrentTransactionStopTimestamp(),
+									nchildren, children, nrels, rels,
+									ndroppedstats, droppedstats,
+									nmsgs, invalMessages,
+									RelcacheInitFileInval,
+									MyXactFlags,
+									InvalidTransactionId, NULL /* plain commit */ ,
+									nsubts, subts, NULL);
 
 		if (replorigin)
 			/* Move LSNs forward for this replication origin */
@@ -1511,9 +1574,10 @@ RecordTransactionCommit(void)
 		if (!replorigin || replorigin_xact_state.origin_timestamp == 0)
 			replorigin_xact_state.origin_timestamp = GetCurrentTransactionStopTimestamp();
 
-		TransactionTreeSetCommitTsData(xid, nchildren, children,
-									   replorigin_xact_state.origin_timestamp,
-									   replorigin_xact_state.origin);
+		TransactionTreeSetCommitTsDataWithOverrides(xid, nchildren, children,
+													replorigin_xact_state.origin_timestamp,
+													replorigin_xact_state.origin,
+													nsubts, subts);
 	}
 
 	/*
@@ -1619,8 +1683,78 @@ cleanup:
 		pfree(rels);
 	if (ndroppedstats)
 		pfree(droppedstats);
+	if (subts)
+		pfree(subts);
 
 	return latestXid;
+}
+
+/*
+ * Mimus: raise the WAL record size error for a commit record with overrides
+ * before the critical section, where it would become a PANIC.  This mirrors
+ * XactLogCommitRecordInternal() and XLogRecordAssemble() for a plain commit.
+ * The counts are int, so the uint64 sums cannot overflow.
+ */
+static void
+XactCheckCommitRecordSize(int nsubxacts, int nrels, int ndroppedstats,
+						  int nmsgs, int nsubts)
+{
+	bool		has_origin = (replorigin_xact_state.origin != InvalidReplOriginId);
+	uint64		data_len;
+	uint64		total_len;
+	uint64		limit = XLogRecordMaxSize;
+
+	/* main data; xinfo is present because it flags the overrides */
+	data_len = sizeof(xl_xact_commit) + sizeof(xl_xact_xinfo);
+	if (nmsgs > 0 || XLogLogicalInfoActive())
+		data_len += sizeof(xl_xact_dbinfo);
+	if (nsubxacts > 0)
+		data_len += MinSizeOfXactSubxacts +
+			(uint64) nsubxacts * sizeof(TransactionId);
+	if (nrels > 0)
+		data_len += MinSizeOfXactRelfileLocators +
+			(uint64) nrels * sizeof(RelFileLocator);
+	if (ndroppedstats > 0)
+		data_len += MinSizeOfXactStatsItems +
+			(uint64) ndroppedstats * sizeof(xl_xact_stats_item);
+	if (nmsgs > 0)
+		data_len += MinSizeOfXactInvals +
+			(uint64) nmsgs * sizeof(SharedInvalidationMessage);
+	if (has_origin)
+		data_len += sizeof(xl_xact_origin);
+	data_len += MinSizeOfXactSubtransTs +
+		(uint64) nsubts * sizeof(xl_xact_subtrans_ts_entry);
+
+	/* record header, block ids and the main data length */
+	total_len = SizeOfXLogRecord + data_len;
+	if (has_origin)
+		total_len += sizeof(uint8) + sizeof(ReplOriginId);	/* XLR_BLOCK_ID_ORIGIN */
+	if (IsSubxactTopXidLogPending())
+		total_len += sizeof(uint8) + sizeof(TransactionId);
+	if (data_len > 255)
+		total_len += sizeof(uint8) + sizeof(uint32);	/* XLR_BLOCK_ID_DATA_LONG */
+	else
+		total_len += sizeof(uint8) + sizeof(uint8); /* XLR_BLOCK_ID_DATA_SHORT */
+
+	/* Tests can lower the limit. */
+	INJECTION_POINT("commit-subtrans-ts-record-limit", &limit);
+
+	if (data_len > PG_UINT32_MAX || total_len > XLogRecordMaxSize ||
+		total_len > limit)
+	{
+		/*
+		 * Drop the pending origin progress and timestamp before aborting so
+		 * RecordTransactionAbort() will not advance the origin as if the
+		 * remote transaction had been applied.
+		 */
+		replorigin_xact_clear(false);
+		ereport(ERROR,
+				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+				 errmsg("commit record with %d commit timestamp overrides is too large",
+						nsubts),
+				 errdetail("WAL record would be %" PRIu64 " bytes (of maximum %" PRIu64 " bytes).",
+						   total_len, Min(limit, (uint64) XLogRecordMaxSize))));
+	}
 }
 
 
@@ -1665,6 +1799,7 @@ AtCommit_Memory(void)
 	 */
 	Assert(TopTransactionContext != NULL);
 	MemoryContextReset(TopTransactionContext);
+	AtEOXact_CommitTsOverrides();
 
 	/*
 	 * Clear these pointers as a pro-forma matter.  (Notionally, while
@@ -1846,10 +1981,12 @@ RecordTransactionAbort(bool isSubXact)
 			 xid);
 
 	/*
-	 * Are we using the replication origins feature?  Or, in other words, are
-	 * we replaying remote actions?
+	 * Are we using the replication origins feature?  Only top-level aborts
+	 * finish a remote transaction; subtransaction aborts must not advance the
+	 * session or standby origin progress before top-level commit.
 	 */
-	replorigin = (replorigin_xact_state.origin != InvalidReplOriginId &&
+	replorigin = (!isSubXact &&
+				  replorigin_xact_state.origin != InvalidReplOriginId &&
 				  replorigin_xact_state.origin != DoNotReplicateId);
 
 	/* Fetch the data we need for the abort record */
@@ -1868,12 +2005,12 @@ RecordTransactionAbort(bool isSubXact)
 		xact_time = GetCurrentTransactionStopTimestamp();
 	}
 
-	XactLogAbortRecord(xact_time,
-					   nchildren, children,
-					   nrels, rels,
-					   ndroppedstats, droppedstats,
-					   MyXactFlags, InvalidTransactionId,
-					   NULL);
+	XactLogAbortRecordInternal(xact_time,
+							   nchildren, children,
+							   nrels, rels,
+							   ndroppedstats, droppedstats,
+							   MyXactFlags, InvalidTransactionId,
+							   NULL, !isSubXact);
 
 	if (replorigin)
 		/* Move LSNs forward for this replication origin */
@@ -2057,6 +2194,7 @@ AtCleanup_Memory(void)
 	 */
 	if (TopTransactionContext != NULL)
 		MemoryContextReset(TopTransactionContext);
+	AtEOXact_CommitTsOverrides();
 
 	/*
 	 * Clear these pointers as a pro-forma matter.  (Notionally, while
@@ -2257,6 +2395,13 @@ StartTransaction(void)
 	xactStopTimestamp = 0;
 
 	/*
+	 * Spock:
+	 * Reset the remoteTransactionStopTimestamp in case we are a
+	 * replication apply worker.
+	 */
+	remoteTransactionStopTimestamp = 0;
+
+	/*
 	 * initialize other subsystems for new transaction
 	 */
 	AtStart_GUC();
@@ -2272,6 +2417,13 @@ StartTransaction(void)
 	/* Schedule transaction timeout */
 	if (TransactionTimeout > 0)
 		enable_timeout_after(TRANSACTION_TIMEOUT, TransactionTimeout);
+
+	/*
+	 * Spock:
+	 * Reset XLogReserveInsertHook
+	 */
+	XLogReserveInsertHook = NULL;
+	XLogReserveInsertHookData = NULL;
 
 	ShowTransactionState("StartTransaction");
 }
@@ -2684,6 +2836,15 @@ PrepareTransaction(void)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot PREPARE a transaction that has exported snapshots")));
+
+	/*
+	 * Mimus: the 2PC state does not keep commit timestamp overrides, so
+	 * COMMIT PREPARED could not apply them.
+	 */
+	if (CommitTsHasPendingSubtransOverrides())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot PREPARE a transaction that has commit timestamp overrides")));
 
 	/* Prevent cancel/die interrupt while cleaning up */
 	HOLD_INTERRUPTS();
@@ -5433,7 +5594,12 @@ AbortSubTransaction(void)
 
 		/* Post-abort cleanup */
 		if (FullTransactionIdIsValid(s->fullTransactionId))
+		{
+			/* Mimus: the aborted subtree's commit timestamp overrides go too */
+			CommitTsAbortSubXactOverrides(XidFromFullTransactionId(s->fullTransactionId),
+										  s->nChildXids, s->childXids);
 			AtSubAbort_childXids();
+		}
 
 		CallSubXactCallbacks(SUBXACT_EVENT_ABORT_SUB, s->subTransactionId,
 							 s->parent->subTransactionId);
@@ -5925,6 +6091,29 @@ XactLogCommitRecord(TimestampTz commit_time,
 					int xactflags, TransactionId twophase_xid,
 					const char *twophase_gid)
 {
+	return XactLogCommitRecordInternal(commit_time, nsubxacts, subxacts,
+									   nrels, rels, ndroppedstats, droppedstats,
+									   nmsgs, msgs, relcacheInval, xactflags,
+									   twophase_xid, twophase_gid, 0, NULL, NULL);
+}
+
+/*
+ * Mimus: as XactLogCommitRecord(), plus nsubts commit timestamp overrides
+ * (xl_xact_subtrans_ts_entry) at the end of a plain commit record.
+ * XactCheckCommitRecordSize() must agree with what is registered here.
+ */
+XLogRecPtr
+XactLogCommitRecordInternal(TimestampTz commit_time,
+							int nsubxacts, TransactionId *subxacts,
+							int nrels, RelFileLocator *rels,
+							int ndroppedstats, xl_xact_stats_item *droppedstats,
+							int nmsgs, SharedInvalidationMessage *msgs,
+							bool relcacheInval,
+							int xactflags, TransactionId twophase_xid,
+							const char *twophase_gid,
+							int nsubts, const char *subts,
+							TimestampTz *logged_time)
+{
 	xl_xact_commit xlrec;
 	xl_xact_xinfo xl_xinfo;
 	xl_xact_dbinfo xl_dbinfo;
@@ -5934,7 +6123,9 @@ XactLogCommitRecord(TimestampTz commit_time,
 	xl_xact_invals xl_invals;
 	xl_xact_twophase xl_twophase;
 	xl_xact_origin xl_origin;
+	xl_xact_subtrans_ts xl_subtrans_ts;
 	uint8		info;
+	XLogRecPtr	result;
 
 	Assert(CritSectionCount > 0);
 
@@ -6019,6 +6210,13 @@ XactLogCommitRecord(TimestampTz commit_time,
 		xl_origin.origin_timestamp = replorigin_xact_state.origin_timestamp;
 	}
 
+	if (nsubts > 0)
+	{
+		Assert(!TransactionIdIsValid(twophase_xid));
+		xl_xinfo.xinfo |= XACT_XINFO_HAS_SUBTRANS_TS;
+		xl_subtrans_ts.nsubts = nsubts;
+	}
+
 	if (xl_xinfo.xinfo != 0)
 		info |= XLOG_XACT_HAS_INFO;
 
@@ -6075,10 +6273,35 @@ XactLogCommitRecord(TimestampTz commit_time,
 	if (xl_xinfo.xinfo & XACT_XINFO_HAS_ORIGIN)
 		XLogRegisterData(&xl_origin, sizeof(xl_xact_origin));
 
+	if (xl_xinfo.xinfo & XACT_XINFO_HAS_SUBTRANS_TS)
+	{
+		XLogRegisterData(&xl_subtrans_ts, MinSizeOfXactSubtransTs);
+		XLogRegisterData(subts,
+						 (uint32) ((Size) nsubts * sizeof(xl_xact_subtrans_ts_entry)));
+	}
+
 	/* we allow filtering by xacts */
 	XLogSetRecordFlags(XLOG_INCLUDE_ORIGIN);
 
-	return XLogInsert(RM_XACT_ID, info);
+	/*
+	 * Spock:
+	 * Install our hook for the call to XLogInsert() so that we can
+	 * modify the xactStopTimestamp and the xact_time of the xlrec
+	 * while holding the lock that determines the commit-LSN to ensure
+	 * the commit timestamps are monotonically increasing.
+	 */
+	XLogReserveInsertHook = EnsureMonotonicTransactionStopTimestamp;
+	XLogReserveInsertHookData = (void *)&xlrec;
+	result = XLogInsert(RM_XACT_ID, info);
+	XLogReserveInsertHook = NULL;
+	XLogReserveInsertHookData = NULL;
+
+	/* The reservation hook can advance the clock while assigning the LSN.
+	 * A prepared transaction must publish the timestamp redo will see. */
+	if (logged_time != NULL)
+		*logged_time = xlrec.xact_time;
+
+	return result;
 }
 
 /*
@@ -6087,13 +6310,14 @@ XactLogCommitRecord(TimestampTz commit_time,
  * A 2pc abort will be emitted when twophase_xid is valid, a plain one
  * otherwise.
  */
-XLogRecPtr
-XactLogAbortRecord(TimestampTz abort_time,
-				   int nsubxacts, TransactionId *subxacts,
-				   int nrels, RelFileLocator *rels,
-				   int ndroppedstats, xl_xact_stats_item *droppedstats,
-				   int xactflags, TransactionId twophase_xid,
-				   const char *twophase_gid)
+static XLogRecPtr
+XactLogAbortRecordInternal(TimestampTz abort_time,
+						   int nsubxacts, TransactionId *subxacts,
+						   int nrels, RelFileLocator *rels,
+						   int ndroppedstats, xl_xact_stats_item *droppedstats,
+						   int xactflags, TransactionId twophase_xid,
+						   const char *twophase_gid,
+						   bool log_origin)
 {
 	xl_xact_abort xlrec;
 	xl_xact_xinfo xl_xinfo;
@@ -6161,10 +6385,10 @@ XactLogAbortRecord(TimestampTz abort_time,
 	}
 
 	/*
-	 * Dump transaction origin information. We need this during recovery to
-	 * update the replication origin progress.
+	 * Dump transaction origin information for top-level aborts so recovery
+	 * updates progress only when the full remote transaction aborted.
 	 */
-	if (replorigin_xact_state.origin != InvalidReplOriginId)
+	if (log_origin && replorigin_xact_state.origin != InvalidReplOriginId)
 	{
 		xl_xinfo.xinfo |= XACT_XINFO_HAS_ORIGIN;
 
@@ -6227,6 +6451,20 @@ XactLogAbortRecord(TimestampTz abort_time,
 	return XLogInsert(RM_XACT_ID, info);
 }
 
+XLogRecPtr
+XactLogAbortRecord(TimestampTz abort_time,
+				   int nsubxacts, TransactionId *subxacts,
+				   int nrels, RelFileLocator *rels,
+				   int ndroppedstats, xl_xact_stats_item *droppedstats,
+				   int xactflags, TransactionId twophase_xid,
+				   const char *twophase_gid)
+{
+	return XactLogAbortRecordInternal(abort_time, nsubxacts, subxacts,
+									  nrels, rels, ndroppedstats,
+									  droppedstats, xactflags, twophase_xid,
+									  twophase_gid, true);
+}
+
 /*
  * Before 9.0 this was a fairly short function, but now it performs many
  * actions for which the order of execution is critical.
@@ -6235,7 +6473,8 @@ static void
 xact_redo_commit(xl_xact_parsed_commit *parsed,
 				 TransactionId xid,
 				 XLogRecPtr lsn,
-				 ReplOriginId origin_id)
+				 ReplOriginId origin_id,
+				 int nsubts, const char *subts)
 {
 	TransactionId max_xid;
 	TimestampTz commit_time;
@@ -6250,14 +6489,17 @@ xact_redo_commit(xl_xact_parsed_commit *parsed,
 	Assert(((parsed->xinfo & XACT_XINFO_HAS_ORIGIN) == 0) ==
 		   (origin_id == InvalidReplOriginId));
 
-	if (parsed->xinfo & XACT_XINFO_HAS_ORIGIN)
+	/* Match both primary commit paths, including origins with no timestamp. */
+	if (origin_id != InvalidReplOriginId && origin_id != DoNotReplicateId &&
+		parsed->origin_timestamp != 0)
 		commit_time = parsed->origin_timestamp;
 	else
 		commit_time = parsed->xact_time;
 
 	/* Set the transaction commit timestamp and metadata */
-	TransactionTreeSetCommitTsData(xid, parsed->nsubxacts, parsed->subxacts,
-								   commit_time, origin_id);
+	TransactionTreeSetCommitTsDataWithOverrides(xid, parsed->nsubxacts,
+												parsed->subxacts, commit_time,
+												origin_id, nsubts, subts);
 
 	if (standbyState == STANDBY_DISABLED)
 	{
@@ -6463,6 +6705,48 @@ xact_redo_abort(xl_xact_parsed_abort *parsed, TransactionId xid,
 	}
 }
 
+/*
+ * Mimus: parse a commit record, checking all record parts and commit timestamp
+ * overrides against the record length before ParseCommitRecord() reads it.
+ */
+void
+XactParseCommitRecordChecked(XLogReaderState *record,
+							 xl_xact_parsed_commit *parsed,
+							 int *nsubts_out, const char **subts_out,
+							 int emode)
+{
+	xl_xact_commit *xlrec = (xl_xact_commit *) XLogRecGetData(record);
+	int			nsubts;
+	const char *subts;
+
+	if (!ParseCommitRecordSubtransTs(XLogRecGetInfo(record), xlrec,
+									 XLogRecGetDataLen(record),
+									 &nsubts, &subts))
+		ereport(emode,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("invalid commit timestamp overrides in commit record at %X/%08X",
+						LSN_FORMAT_ARGS(record->ReadRecPtr)),
+				 errdetail("The record of transaction %u is %u bytes long and its parts do not add up.",
+						   XLogRecGetXid(record), XLogRecGetDataLen(record))));
+
+	ParseCommitRecord(XLogRecGetInfo(record), xlrec, parsed);
+
+	if (nsubts > 0 &&
+		!SubtransTsMatchesCommitTree(XLogRecGetXid(record), parsed->nsubxacts,
+									 parsed->subxacts, nsubts, subts))
+		ereport(emode,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("invalid commit timestamp overrides in commit record at %X/%08X",
+						LSN_FORMAT_ARGS(record->ReadRecPtr)),
+				 errdetail("The overrides of transaction %u do not follow its subtransactions.",
+						   XLogRecGetXid(record))));
+
+	if (nsubts_out)
+		*nsubts_out = nsubts;
+	if (subts_out)
+		*subts_out = subts;
+}
+
 void
 xact_redo(XLogReaderState *record)
 {
@@ -6473,21 +6757,27 @@ xact_redo(XLogReaderState *record)
 
 	if (info == XLOG_XACT_COMMIT)
 	{
-		xl_xact_commit *xlrec = (xl_xact_commit *) XLogRecGetData(record);
 		xl_xact_parsed_commit parsed;
+		int			nsubts;
+		const char *subts;
 
-		ParseCommitRecord(XLogRecGetInfo(record), xlrec, &parsed);
+		XactParseCommitRecordChecked(record, &parsed, &nsubts, &subts, PANIC);
 		xact_redo_commit(&parsed, XLogRecGetXid(record),
-						 record->EndRecPtr, XLogRecGetOrigin(record));
+						 record->EndRecPtr, XLogRecGetOrigin(record),
+						 nsubts, subts);
 	}
 	else if (info == XLOG_XACT_COMMIT_PREPARED)
 	{
-		xl_xact_commit *xlrec = (xl_xact_commit *) XLogRecGetData(record);
 		xl_xact_parsed_commit parsed;
+		int			nsubts;
+		const char *subts;
 
-		ParseCommitRecord(XLogRecGetInfo(record), xlrec, &parsed);
+		/* the parser refuses overrides in this record type */
+		XactParseCommitRecordChecked(record, &parsed, &nsubts, &subts, PANIC);
+		Assert(nsubts == 0);
 		xact_redo_commit(&parsed, parsed.twophase_xid,
-						 record->EndRecPtr, XLogRecGetOrigin(record));
+						 record->EndRecPtr, XLogRecGetOrigin(record),
+						 0, NULL);
 
 		/* Delete TwoPhaseState gxact entry and/or 2PC file. */
 		LWLockAcquire(TwoPhaseStateLock, LW_EXCLUSIVE);
@@ -6548,4 +6838,61 @@ xact_redo(XLogReaderState *record)
 	}
 	else
 		elog(PANIC, "xact_redo: unknown op code %u", info);
+}
+
+/*
+ * Spock:
+ * Hook function used in XactLogCommitRecord() to ensure that the
+ * commit timestamp is monotonically increasing in commit-LSN order.
+ */
+static void
+EnsureMonotonicTransactionStopTimestamp(void *data)
+{
+	xl_xact_commit	   *xlrec = (xl_xact_commit *)data;
+	TimestampTz			logical_clock;
+
+	logical_clock = XLogGetLastTransactionStopTimestamp();
+
+	if (remoteTransactionStopTimestamp != 0)
+	{
+		/*
+		 * We are committing a replication apply worker transaction.
+		 * In this case we only make sure that the logical clock is
+		 * max(logical_clock, new xact_time, remote_xact_time).
+		 * This is sufficient because the apply logic will use the
+		 * tracked remote timestamp or the delta apply tracking data
+		 * in the future, so no need to adjust the timestamp of the
+		 * replication transaction itself.
+		 */
+		if (xlrec->xact_time > logical_clock)
+			logical_clock = xlrec->xact_time;
+		if (remoteTransactionStopTimestamp > logical_clock)
+			logical_clock = remoteTransactionStopTimestamp;
+	}
+	else
+	{
+		/*
+		 * This is a local transaction. Make sure that the xact_time
+		 * higher than any timestamp we have seen thus far.
+		 *
+		 * TODO: This is not postmaster restart safe. If the local
+		 * system clock is further behind other nodes than it takes
+		 * for the postmaster to restart (time between it stops
+		 * accepting new transactions and time when it becomes ready
+		 * to accept new transactions), local transactions will not
+		 * be bumped into the future correctly.
+		 */
+		if (logical_clock >= xlrec->xact_time)
+		{
+			logical_clock++;
+			xlrec->xact_time = logical_clock;
+			xactStopTimestamp = logical_clock;
+
+			XLogReserveInsertHookModifiedRecord = true;
+		}
+		else
+			logical_clock = xlrec->xact_time;
+	}
+
+	XLogSetLastTransactionStopTimestamp(logical_clock);
 }
