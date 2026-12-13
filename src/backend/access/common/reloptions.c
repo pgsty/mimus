@@ -1717,6 +1717,9 @@ parseRelOptionsInternal(Datum options, bool validate, relopt_kind kind,
 			if (p != NULL &&
 				((kind == RELOPT_KIND_ATTRIBUTE &&
 				  strcmp(s, "bbf_original_name") == 0) ||
+				 /* Babelfish records the original index name via ALTER INDEX. */
+				 (kind == RELOPT_KIND_BTREE &&
+				  strcmp(s, "bbf_original_rel_name") == 0) ||
 				 ((kind == RELOPT_KIND_HEAP || kind == RELOPT_KIND_VIEW ||
 				   kind == RELOPT_KIND_PARTITIONED) &&
 				  (strcmp(s, "bbf_original_rel_name") == 0 ||
