@@ -2085,6 +2085,34 @@ selectDumpableNamespace(NamespaceInfo *nsinfo, Archive *fout)
 }
 
 /*
+ * Babelfish suppresses extension DDL, but its catalog data must still be
+ * selected before getTables takes locks.  Honor the same exclusions as
+ * processExtensionTables.  The sys schema is itself an extension member,
+ * so use dump_contains, not the flags for the schema's own definition.
+ */
+static bool
+selectBabelfishConfigTable(TableInfo *tbinfo)
+{
+	Oid			tableoid = tbinfo->dobj.catId.oid;
+	NamespaceInfo *ns = tbinfo->dobj.namespace;
+	ExtensionInfo *ext = findOwningExtension(tbinfo->dobj.catId);
+	Oid			extoid = ext->dobj.catId.oid;
+
+	if (simple_oid_list_member(&extension_exclude_oids, extoid) ||
+		simple_oid_list_member(&schema_exclude_oids, ns->dobj.catId.oid) ||
+		simple_oid_list_member(&table_exclude_oids, tableoid))
+		return false;
+
+	if (extension_include_oids.head != NULL)
+		return simple_oid_list_member(&extension_include_oids, extoid);
+	if (table_include_oids.head != NULL)
+		return simple_oid_list_member(&table_include_oids, tableoid);
+
+	/* A logical database dump implicitly requests its catalog rows. */
+	return bbf_db_name != NULL || (ns->dobj.dump_contains & DUMP_COMPONENT_DATA);
+}
+
+/*
  * selectDumpableTable: policy-setting subroutine
  *		Mark a table as to be dumped or not
  */
@@ -2092,7 +2120,16 @@ static void
 selectDumpableTable(TableInfo *tbinfo, Archive *fout)
 {
 	if (checkExtensionMembership(&tbinfo->dobj, fout))
-		return;					/* extension membership overrides all else */
+	{
+		if (fout->dopt->dumpSchema && !fout->dopt->binary_upgrade &&
+			isBabelfishConfigTable(fout, tbinfo) &&
+			selectBabelfishConfigTable(tbinfo))
+		{
+			tbinfo->dobj.dump |= DUMP_COMPONENT_DATA;
+			makeTableDataInfo(fout->dopt, tbinfo);
+		}
+		return;
+	}
 
 	/*
 	 * If specific tables are being dumped, dump just those tables; else, dump

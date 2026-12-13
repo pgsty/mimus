@@ -430,21 +430,6 @@ bbf_selectDumpableObject(DumpableObject *dobj, Archive *fout)
 							dobj->dump &= ~DUMP_COMPONENT_ACL;
 					}
 					break;
-					default:
-						{
-							/*
-							 * Mark Babelfish catalog table data to be dumped if not in
-							 * binary-upgrade mode. This is needed since babelfish extensions
-							 * are not marked to be dumped so catalog table data explicitly
-							 * need to be marked as dumpable.
-							 */
-							if (isBabelfishConfigTable(fout, tbinfo) && fout->dopt->dumpSchema)
-							{
-								tbinfo->dobj.dump |= DUMP_COMPONENT_DATA;
-								/* also prepare the dumpable object upfront */
-								makeTableDataInfo(fout->dopt, tbinfo);
-							}
-						}
 				}
 			}
 			break;
